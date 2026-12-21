@@ -604,13 +604,77 @@ def api_option_contracts():
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
+def _limit_triggered(side: str, cur_px: float | None, limit_px: float) -> bool:
+    if cur_px is None or cur_px <= 0 or limit_px <= 0:
+        return False
+    return (cur_px <= limit_px) if side == "BUY" else (cur_px >= limit_px)
+
+
+def _enrich_orders_and_summary(orders: list[dict], ltp_map: dict[str, float]) -> tuple[dict, list[str]]:
+    """Sync pending LIMIT fills against LTP, compute open & closed P&L, and aggregate consolidated summary."""
+    just_filled: list[str] = []
+    unrealized = 0.0
+    realized = 0.0
+    open_cnt = 0
+    pending_cnt = 0
+    closed_cnt = 0
+
+    for o in orders:
+        st = o["status"]
+        cur_px = ltp_map.get(o["instrument_token"])
+
+        # Promote pending LIMIT order to FILLED only when market reaches limit price
+        if st == "OPEN" and o.get("order_type") == "LIMIT" and _limit_triggered(o["side"], cur_px, o["order_price"]):
+            HE.update_sandbox_order_status(o["order_id"], "FILLED")
+            o["status"] = "FILLED"
+            st = "FILLED"
+            just_filled.append(o["order_id"])
+
+        if st in ("FILLED", "PLACED"):
+            open_cnt += 1
+            o["current_ltp"] = round(float(cur_px), 2) if cur_px is not None else None
+            if cur_px is not None and o["order_price"]:
+                diff = (cur_px - o["order_price"]) if o["side"] == "BUY" else (o["order_price"] - cur_px)
+                pnl = round(diff * o["quantity"], 2)
+                o["pnl"] = pnl
+                unrealized += pnl
+            else:
+                o["pnl"] = None
+        elif st == "OPEN":
+            pending_cnt += 1
+            o["current_ltp"] = round(float(cur_px), 2) if cur_px is not None else None
+            o["pnl"] = None
+        elif st == "CLOSED":
+            o["current_ltp"] = o.get("exit_price")
+            if o.get("realized_pnl") is not None:
+                closed_cnt += 1
+                rpnl = round(float(o["realized_pnl"]), 2)
+                o["pnl"] = rpnl
+                realized += rpnl
+            else:
+                o["pnl"] = None
+        else:
+            o["current_ltp"] = None
+            o["pnl"] = None
+
+    summary = {
+        "open_count": open_cnt,
+        "pending_count": pending_cnt,
+        "closed_count": closed_cnt,
+        "unrealized_pnl": round(unrealized, 2),
+        "realized_pnl": round(realized, 2),
+        "total_pnl": round(realized + unrealized, 2),
+    }
+    return summary, just_filled
+
+
 @app.get("/api/sandbox/orders")
 def api_sandbox_orders():
     orders = HE.list_sandbox_orders(limit=100)
     live = request.args.get("live", "1") != "0"
     active_tokens = [
         o["instrument_token"] for o in orders
-        if o["status"] not in ("CANCELLED", "CLOSED", "REJECTED") and o.get("instrument_token")
+        if o["status"] in ("OPEN", "FILLED", "PLACED") and o.get("instrument_token")
     ]
     ltp_map: dict[str, float] = {}
     if live and active_tokens:
@@ -621,17 +685,10 @@ def api_sandbox_orders():
         except Exception:
             ltp_map = {}
 
-    for o in orders:
-        cur_px = ltp_map.get(o["instrument_token"])
-        o["current_ltp"] = round(float(cur_px), 2) if cur_px is not None else None
-        if cur_px is not None and o["status"] not in ("CANCELLED", "CLOSED", "REJECTED") and o["order_price"]:
-            diff = (cur_px - o["order_price"]) if o["side"] == "BUY" else (o["order_price"] - cur_px)
-            o["pnl"] = round(diff * o["quantity"], 2)
-        else:
-            o["pnl"] = None
-
+    summary, _ = _enrich_orders_and_summary(orders, ltp_map)
     return jsonify({
         "orders": orders,
+        "summary": summary,
         "has_sandbox_token": bool(_sandbox_token()),
         "mode": state["mode"],
     })
@@ -639,39 +696,37 @@ def api_sandbox_orders():
 
 @app.get("/api/sandbox/positions/ltp")
 def api_sandbox_positions_ltp():
-    """Lightweight refresh: fetches live LTP ONLY for active placed option contracts."""
+    """Lightweight refresh: fetches live LTP ONLY for active/pending placed option contracts."""
     orders = HE.list_sandbox_orders(limit=100)
     active = [
         o for o in orders
-        if o["status"] not in ("CANCELLED", "CLOSED", "REJECTED") and o.get("instrument_token")
+        if o["status"] in ("OPEN", "FILLED", "PLACED") and o.get("instrument_token")
     ]
-    if not active:
-        return jsonify({"positions": {}, "active_count": 0, "updated_at": datetime.now(IST).strftime("%H:%M:%S")})
     tokens = list(dict.fromkeys(o["instrument_token"] for o in active))
-    with lock:
-        cur_prov = provider
     ltp_map: dict[str, float] = {}
-    try:
-        ltp_map = cur_prov.quotes_ltp(tokens)
-    except TokenRejectedError as e:
-        return jsonify({"ok": False, "error": str(e)}), 401
-    except Exception:
-        ltp_map = {}
+    if tokens:
+        with lock:
+            cur_prov = provider
+        try:
+            ltp_map = cur_prov.quotes_ltp(tokens)
+        except TokenRejectedError as e:
+            return jsonify({"ok": False, "error": str(e)}), 401
+        except Exception:
+            ltp_map = {}
 
+    summary, just_filled = _enrich_orders_and_summary(orders, ltp_map)
     positions = {}
     for o in active:
-        cur_px = ltp_map.get(o["instrument_token"])
-        if cur_px is None:
-            continue
-        cur_px_r = round(float(cur_px), 2)
-        pnl = None
-        if o["order_price"]:
-            diff = (cur_px - o["order_price"]) if o["side"] == "BUY" else (o["order_price"] - cur_px)
-            pnl = round(diff * o["quantity"], 2)
-        positions[o["order_id"]] = {"current_ltp": cur_px_r, "pnl": pnl}
+        positions[o["order_id"]] = {
+            "status": o["status"],
+            "current_ltp": o.get("current_ltp"),
+            "pnl": o.get("pnl"),
+        }
 
     return jsonify({
         "positions": positions,
+        "just_filled": just_filled,
+        "summary": summary,
         "active_count": len(active),
         "updated_at": datetime.now(IST).strftime("%H:%M:%S"),
     })
@@ -704,14 +759,30 @@ def api_sandbox_place_order():
         return jsonify({"ok": False, "error": "Enter a valid positive limit price."}), 400
 
     use_real_sandbox = (state["mode"] == "upstox" and not inst_tok.startswith("MOCK_"))
-    order_price = limit_px if (order_type == "LIMIT" and limit_px > 0) else ref_ltp
+    with lock:
+        cur_prov = provider
+    live_opt_px = ref_ltp
+    try:
+        q = cur_prov.quotes_ltp([inst_tok])
+        if q.get(inst_tok):
+            live_opt_px = float(q[inst_tok])
+    except Exception:
+        pass
+
+    if order_type == "MARKET":
+        order_price = live_opt_px if live_opt_px > 0 else ref_ltp
+        init_status = "FILLED"
+    else:
+        order_price = limit_px
+        init_status = "FILLED" if _limit_triggered(side, live_opt_px, limit_px) else "OPEN"
 
     if use_real_sandbox:
         sb_tok = _sandbox_token()
         if not sb_tok:
             return jsonify({"ok": False, "error": "Save your Upstox Sandbox Token in Setup -> Sandbox Options API first."}), 400
         try:
-            res = UpstoxSandboxClient(sb_tok).place_order(
+            sb_client = UpstoxSandboxClient(sb_tok)
+            res = sb_client.place_order(
                 instrument_token=inst_tok,
                 side=side,
                 quantity=quantity,
@@ -720,10 +791,23 @@ def api_sandbox_place_order():
                 price=limit_px,
                 tag=tag,
             )
+            oid = res.get("order_id") or f"SB-{int(time.time() * 1000)}"
+            details = sb_client.get_order_details(oid)
+            if isinstance(details, dict):
+                st_raw = str(details.get("status") or "").lower()
+                if "complete" in st_raw or "fill" in st_raw:
+                    init_status = "FILLED"
+                elif "open" in st_raw or "pending" in st_raw or "trig" in st_raw:
+                    init_status = "OPEN"
+                elif "reject" in st_raw:
+                    init_status = "REJECTED"
+                avg_px = float(details.get("average_price") or 0)
+                if avg_px > 0:
+                    order_price = avg_px
         except Exception as e:
             return jsonify({"ok": False, "error": str(e)}), 400
         saved = HE.record_sandbox_order({
-            "order_id": res.get("order_id") or f"SB-{int(time.time() * 1000)}",
+            "order_id": oid,
             "mode": "upstox_sandbox",
             "underlying": sym,
             "trading_symbol": tsym,
@@ -738,7 +822,7 @@ def api_sandbox_place_order():
             "product": product,
             "order_type": order_type,
             "order_price": order_price,
-            "status": "PLACED",
+            "status": init_status,
             "tag": tag,
             "raw": res.get("raw") or {},
         })
@@ -761,7 +845,7 @@ def api_sandbox_place_order():
         "product": product,
         "order_type": order_type,
         "order_price": order_price,
-        "status": "FILLED" if order_type == "MARKET" else "OPEN",
+        "status": init_status,
         "tag": tag,
         "raw": {"simulated": True},
     })
@@ -802,6 +886,8 @@ def api_sandbox_squareoff():
     existing = HE.get_sandbox_order(oid)
     if not existing:
         return jsonify({"ok": False, "error": "Order not found"}), 404
+    if existing["status"] not in ("FILLED", "PLACED"):
+        return jsonify({"ok": False, "error": f"Cannot exit order with status {existing['status']}."}), 400
     exit_side = "SELL" if existing["side"] == "BUY" else "BUY"
     with lock:
         cur_prov = provider
@@ -809,7 +895,7 @@ def api_sandbox_squareoff():
         ltp_map = cur_prov.quotes_ltp([existing["instrument_token"]])
     except Exception:
         ltp_map = {}
-    exit_px = ltp_map.get(existing["instrument_token"]) or existing["order_price"]
+    exit_px = float(ltp_map.get(existing["instrument_token"]) or existing["order_price"])
 
     if existing["mode"] == "upstox_sandbox" and not existing["instrument_token"].startswith("MOCK_"):
         sb_tok = _sandbox_token()
@@ -833,7 +919,9 @@ def api_sandbox_squareoff():
         exit_id = f"MOCK-SQ-{int(time.time() * 1000)}"
         raw = {"simulated_squareoff": oid}
 
-    HE.update_sandbox_order_status(oid, "CLOSED")
+    diff = (exit_px - existing["order_price"]) if existing["side"] == "BUY" else (existing["order_price"] - exit_px)
+    realized = round(diff * existing["quantity"], 2)
+    HE.update_sandbox_order_status(oid, "CLOSED", exit_price=exit_px, realized_pnl=realized)
     exit_order = HE.record_sandbox_order({
         "order_id": exit_id,
         "mode": existing["mode"],
@@ -854,7 +942,7 @@ def api_sandbox_squareoff():
         "tag": "sqoff",
         "raw": raw,
     })
-    return jsonify({"ok": True, "exit_order": exit_order})
+    return jsonify({"ok": True, "exit_order": exit_order, "realized_pnl": realized, "exit_price": round(exit_px, 2)})
 
 
 @app.get("/api/watchlist")

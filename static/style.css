@@ -910,8 +910,21 @@ html:not(.dark) .legend { background: rgba(255, 255, 255, 0.85); color: #141a26;
 .ot-msg.ok { color: var(--up); }
 .ot-msg.err { color: var(--down); }
 
+.pnl-summary-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  font: 600 11.5px "JetBrains Mono", monospace;
+}
+.pnl-summary-bar > span > b { font-weight: 700; }
+
 .ord-hist-wrap {
-  max-height: 292px;
+  max-height: 262px;
   overflow-y: auto;
   overflow-x: auto;
   border: 1px solid var(--line);

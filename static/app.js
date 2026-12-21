@@ -1184,11 +1184,15 @@ function syncSandboxBadge(st) {
 }
 
 function applyDockUI() {
+  const wasHidden = $("orderDockBody").hidden;
   const open = prefs.order_dock_open !== false;
   $("orderDockBody").hidden = !open;
   $("toggleDockBtn").textContent = open ? "▾ Hide" : "▴ Options & Orders";
   if ($("posRefreshSel")) $("posRefreshSel").value = String(prefs.pos_refresh_sec ?? 3);
   if (typeof setupPosRefreshTimer === "function") setupPosRefreshTimer();
+  if (wasHidden && open && selectedSym && !replayActive && typeof loadOptionContracts === "function") {
+    loadOptionContracts(selectedSym, false);
+  }
 }
 $("toggleDockBtn").onclick = () => {
   savePrefs({ order_dock_open: !(prefs.order_dock_open !== false) });
@@ -1267,7 +1271,7 @@ function renderOptionChain() {
         ...picked,
       };
       $("otSelectedTxt").textContent = `${picked.trading_symbol} · LTP ₹${f2(picked.ltp)} · Lot ${picked.lot_size}`;
-      if (!$("sbLimitPrice").value) $("sbLimitPrice").value = picked.ltp || "";
+      $("sbLimitPrice").value = picked.ltp || "";
       updateQtyPreview();
       renderOptionChain();
     };
@@ -1275,7 +1279,7 @@ function renderOptionChain() {
 }
 
 async function loadOptionContracts(sym, force = false) {
-  if (!sym) return;
+  if (!sym || prefs.order_dock_open === false) return;
   try {
     const res = await (await fetch(`/api/options/contracts?symbol=${encodeURIComponent(sym)}&force=${force ? 1 : 0}`)).json();
     if (res.error && !res.rows) {
@@ -1304,8 +1308,27 @@ async function loadOptionContracts(sym, force = false) {
 let hasActivePositions = false;
 let posRefreshTimer = null;
 
-async function refreshPositionPricesOnly() {
-  if (!hasActivePositions) return;
+function fmtRs(v) {
+  if (v == null || !isFinite(v)) return "₹0.00";
+  const sign = v > 0 ? "+" : v < 0 ? "-" : "";
+  return `${sign}₹${Math.abs(Number(v)).toFixed(2)}`;
+}
+
+function renderPnlSummary(sum) {
+  if (!sum) return;
+  const setVal = (id, v) => {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = fmtRs(v);
+    el.className = v > 0 ? "up" : v < 0 ? "down" : "";
+  };
+  setVal("sumOpenPnl", sum.unrealized_pnl || 0);
+  setVal("sumClosedPnl", sum.realized_pnl || 0);
+  setVal("sumTotalPnl", sum.total_pnl || 0);
+}
+
+async function refreshPositionPricesOnly(manual = false) {
+  if (!manual && !hasActivePositions) return;
   try {
     const res = await (await fetch("/api/sandbox/positions/ltp")).json();
     const posMap = res.positions || {};
@@ -1313,10 +1336,22 @@ async function refreshPositionPricesOnly() {
       const ltpEl = document.querySelector(`[data-pos-ltp="${CSS.escape(oid)}"]`);
       const pnlEl = document.querySelector(`[data-pos-pnl="${CSS.escape(oid)}"]`);
       if (ltpEl && info.current_ltp != null) ltpEl.textContent = f2(info.current_ltp);
-      if (pnlEl && info.pnl != null) {
-        pnlEl.textContent = `${info.pnl >= 0 ? "+" : ""}${f2(info.pnl)}`;
-        pnlEl.className = `num ${info.pnl >= 0 ? "up" : "down"}`;
+      if (pnlEl) {
+        if (info.pnl != null) {
+          pnlEl.textContent = `${info.pnl >= 0 ? "+" : ""}${f2(info.pnl)}`;
+          pnlEl.className = `num ${info.pnl >= 0 ? "up" : "down"}`;
+        } else {
+          pnlEl.textContent = "–";
+          pnlEl.className = "num muted";
+        }
       }
+    }
+    if (res.summary) renderPnlSummary(res.summary);
+    if ($("posSyncMeta")) {
+      $("posSyncMeta").textContent = `${res.active_count || 0} active @ ${res.updated_at || "now"}`;
+    }
+    if (res.just_filled && res.just_filled.length) {
+      loadSandboxOrders(false);
     }
   } catch (e) {
     console.error(e);
@@ -1328,7 +1363,7 @@ function setupPosRefreshTimer() {
   const secs = Number(prefs.pos_refresh_sec ?? 3);
   if (secs > 0) {
     posRefreshTimer = setInterval(() => {
-      if (!document.hidden && hasActivePositions) refreshPositionPricesOnly();
+      if (!document.hidden && hasActivePositions) refreshPositionPricesOnly(false);
     }, secs * 1000);
   }
 }
@@ -1337,15 +1372,21 @@ $("posRefreshSel").onchange = () => {
   const secs = Number($("posRefreshSel").value || 0);
   savePrefs({ pos_refresh_sec: secs });
   setupPosRefreshTimer();
-  if (secs > 0 && hasActivePositions) refreshPositionPricesOnly();
+  if (secs > 0) refreshPositionPricesOnly(true);
 };
-$("refreshPosBtn").onclick = refreshPositionPricesOnly;
+$("refreshPosBtn").onclick = async () => {
+  const b = $("refreshPosBtn");
+  b.disabled = true;
+  await refreshPositionPricesOnly(true);
+  b.disabled = false;
+};
 
 async function loadSandboxOrders(withLive = true) {
   try {
     const res = await (await fetch(`/api/sandbox/orders?live=${withLive ? 1 : 0}`)).json();
     const list = res.orders || [];
-    hasActivePositions = list.some(o => !["CANCELLED", "CLOSED", "REJECTED"].includes(o.status));
+    hasActivePositions = list.some(o => ["OPEN", "FILLED", "PLACED"].includes(o.status));
+    renderPnlSummary(res.summary || { unrealized_pnl: 0, realized_pnl: 0, total_pnl: 0 });
     const tb = $("ordHistBody");
     if (!list.length) {
       tb.innerHTML = '<tr><td colspan="9" class="muted" style="text-align:center;padding:18px">No sandbox orders placed yet.</td></tr>';
@@ -1353,20 +1394,27 @@ async function loadSandboxOrders(withLive = true) {
     }
     tb.innerHTML = list.map(o => {
       const sideCls = o.side === "BUY" ? "up" : "down";
-      const pnlCls = (o.pnl || 0) >= 0 ? "up" : "down";
+      const pnlCls = (o.pnl || 0) > 0 ? "up" : (o.pnl || 0) < 0 ? "down" : "muted";
       const tm = (o.created_at || "").slice(11, 19);
-      const active = !["CANCELLED", "CLOSED", "REJECTED"].includes(o.status);
-      const act = active
-        ? `<button class="btn-xs" data-sqoff="${esc(o.order_id)}" type="button">Exit</button> <button class="btn-xs danger" data-ocancel="${esc(o.order_id)}" type="button">✕</button>`
-        : '<span class="muted">–</span>';
+      const isSqLeg = o.tag === "sqoff";
+      let act = '<span class="muted">–</span>';
+      if (o.status === "OPEN") {
+        act = `<button class="btn-xs danger" data-ocancel="${esc(o.order_id)}" type="button" title="Cancel pending limit order">Cancel</button>`;
+      } else if (o.status === "FILLED" || o.status === "PLACED") {
+        act = `<button class="btn-xs" data-sqoff="${esc(o.order_id)}" type="button">Exit</button> <button class="btn-xs danger" data-ocancel="${esc(o.order_id)}" type="button">✕</button>`;
+      } else if (isSqLeg) {
+        act = '<span class="muted" style="font-size:10px">Exit Leg</span>';
+      }
+      const pxDisp = o.status === "CLOSED" && o.exit_price != null ? f2(o.exit_price) : (o.current_ltp != null ? f2(o.current_ltp) : "–");
+      const pnlDisp = o.pnl != null ? `${o.pnl >= 0 ? "+" : ""}${f2(o.pnl)}` : "–";
       return `<tr>
         <td>${esc(tm)}</td>
         <td title="${esc(o.order_id)}"><strong>${esc(o.trading_symbol)}</strong></td>
         <td class="${sideCls}"><b>${esc(o.side)}</b></td>
         <td class="num">${o.quantity}</td>
         <td class="num">${f2(o.order_price)}</td>
-        <td class="num" data-pos-ltp="${esc(o.order_id)}">${o.current_ltp != null ? f2(o.current_ltp) : "–"}</td>
-        <td class="num ${pnlCls}" data-pos-pnl="${esc(o.order_id)}">${o.pnl != null ? (o.pnl >= 0 ? "+" : "") + f2(o.pnl) : "–"}</td>
+        <td class="num" data-pos-ltp="${esc(o.order_id)}">${pxDisp}</td>
+        <td class="num ${pnlCls}" data-pos-pnl="${esc(o.order_id)}">${pnlDisp}</td>
         <td class="ctr"><span class="badge">${esc(o.status)}</span></td>
         <td class="ctr">${act}</td>
       </tr>`;
@@ -1379,7 +1427,7 @@ async function loadSandboxOrders(withLive = true) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ order_id: b.dataset.ocancel }),
         });
-        loadSandboxOrders();
+        loadSandboxOrders(false);
       };
     });
     tb.querySelectorAll("[data-sqoff]").forEach(b => {
@@ -1389,7 +1437,7 @@ async function loadSandboxOrders(withLive = true) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ order_id: b.dataset.sqoff }),
         });
-        loadSandboxOrders();
+        loadSandboxOrders(true);
       };
     });
   } catch (e) {
@@ -1397,8 +1445,23 @@ async function loadSandboxOrders(withLive = true) {
   }
 }
 
-$("refreshOptBtn").onclick = () => { if (selectedSym) loadOptionContracts(selectedSym, true); };
-$("refreshOrdBtn").onclick = () => loadSandboxOrders(true);
+$("refreshOptBtn").onclick = async () => {
+  if (prefs.order_dock_open === false) {
+    pushInfoToast("Options dock is hidden — click '▴ Options & Orders' to load option chain.");
+    return;
+  }
+  if (!selectedSym) return;
+  const b = $("refreshOptBtn");
+  b.disabled = true;
+  await loadOptionContracts(selectedSym, true);
+  b.disabled = false;
+};
+$("refreshOrdBtn").onclick = async () => {
+  const b = $("refreshOrdBtn");
+  b.disabled = true;
+  await loadSandboxOrders(true);
+  b.disabled = false;
+};
 
 $("sandboxOrderForm").onsubmit = async e => {
   e.preventDefault();

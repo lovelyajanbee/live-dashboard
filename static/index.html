@@ -336,6 +336,12 @@
 
       <!-- Right: Watch Order History & Live P&L -->
       <div class="od-col">
+        <div class="pnl-summary-bar" id="pnlSummaryBar">
+          <span>Open: <b id="sumOpenPnl">₹0.00</b></span>
+          <span>Closed: <b id="sumClosedPnl">₹0.00</b></span>
+          <span>Total P&amp;L: <b id="sumTotalPnl">₹0.00</b></span>
+          <span class="muted" id="posSyncMeta" style="margin-left:auto">–</span>
+        </div>
         <div class="ord-hist-wrap">
           <table id="ordHistTable">
             <thead>
@@ -345,7 +351,7 @@
                 <th>Side</th>
                 <th class="num">Qty</th>
                 <th class="num">Price</th>
-                <th class="num">LTP</th>
+                <th class="num">LTP / Exit</th>
                 <th class="num">P&amp;L</th>
                 <th class="ctr">Status</th>
                 <th class="ctr">Action</th>

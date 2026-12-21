@@ -99,6 +99,8 @@ def init_db():
                 product TEXT NOT NULL,
                 order_type TEXT NOT NULL,
                 order_price REAL NOT NULL,
+                exit_price REAL,
+                realized_pnl REAL,
                 status TEXT NOT NULL,
                 tag TEXT NOT NULL DEFAULT '',
                 raw_json TEXT NOT NULL DEFAULT '{}'
@@ -111,6 +113,11 @@ def init_db():
             con.execute("ALTER TABLE eod_day_meta ADD COLUMN cb_window TEXT NOT NULL DEFAULT '09:15-10:00'")
         if "calc_ver" not in cols:
             con.execute("ALTER TABLE eod_day_meta ADD COLUMN calc_ver INTEGER NOT NULL DEFAULT 1")
+        sb_cols = {r["name"] for r in con.execute("PRAGMA table_info(sandbox_orders)").fetchall()}
+        if "exit_price" not in sb_cols:
+            con.execute("ALTER TABLE sandbox_orders ADD COLUMN exit_price REAL")
+        if "realized_pnl" not in sb_cols:
+            con.execute("ALTER TABLE sandbox_orders ADD COLUMN realized_pnl REAL")
 
 
 init_db()
@@ -906,6 +913,8 @@ def sync_history(symbols: list[str], provider, keys: dict[str, str], days: int =
 # ---------- Sandbox Option Orders Ledger ----------
 def record_sandbox_order(order: dict) -> dict:
     created_at = order.get("created_at") or datetime.now(IST).isoformat(timespec="seconds")
+    exit_px = round(float(order["exit_price"]), 2) if order.get("exit_price") is not None else None
+    realized = round(float(order["realized_pnl"]), 2) if order.get("realized_pnl") is not None else None
     row_vals = (
         str(order.get("order_id") or ""),
         str(order.get("mode") or "mock"),
@@ -923,6 +932,8 @@ def record_sandbox_order(order: dict) -> dict:
         str(order.get("product") or "I").upper(),
         str(order.get("order_type") or "MARKET").upper(),
         round(float(order.get("order_price") or 0), 2),
+        exit_px,
+        realized,
         str(order.get("status") or "PLACED").upper(),
         str(order.get("tag") or "live-dash"),
         json.dumps(order.get("raw") or {}),
@@ -932,14 +943,16 @@ def record_sandbox_order(order: dict) -> dict:
             """
             INSERT INTO sandbox_orders
             (order_id, mode, created_at, underlying, trading_symbol, instrument_token, expiry, strike,
-             option_type, side, lots, lot_size, quantity, product, order_type, order_price, status, tag, raw_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             option_type, side, lots, lot_size, quantity, product, order_type, order_price, exit_price, realized_pnl, status, tag, raw_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             row_vals,
         )
         con.commit()
         row = con.execute("SELECT * FROM sandbox_orders WHERE id = ?", (cur.lastrowid,)).fetchone()
-    return dict(row)
+    d = dict(row)
+    d.pop("raw_json", None)
+    return d
 
 
 def list_sandbox_orders(limit: int = 100) -> list[dict]:
@@ -969,11 +982,29 @@ def get_sandbox_order(order_id: str) -> dict | None:
     return d
 
 
-def update_sandbox_order_status(order_id: str, status: str) -> dict | None:
+def update_sandbox_order_status(
+    order_id: str,
+    status: str,
+    order_price: float | None = None,
+    exit_price: float | None = None,
+    realized_pnl: float | None = None,
+) -> dict | None:
+    sets = ["status = ?"]
+    vals: list = [status.upper()]
+    if order_price is not None:
+        sets.append("order_price = ?")
+        vals.append(round(float(order_price), 2))
+    if exit_price is not None:
+        sets.append("exit_price = ?")
+        vals.append(round(float(exit_price), 2))
+    if realized_pnl is not None:
+        sets.append("realized_pnl = ?")
+        vals.append(round(float(realized_pnl), 2))
+    vals.extend([str(order_id), str(order_id)])
     with _DB_LOCK, _conn() as con:
         con.execute(
-            "UPDATE sandbox_orders SET status = ? WHERE order_id = ? OR CAST(id AS TEXT) = ?",
-            (status.upper(), str(order_id), str(order_id)),
+            f"UPDATE sandbox_orders SET {', '.join(sets)} WHERE order_id = ? OR CAST(id AS TEXT) = ?",
+            tuple(vals),
         )
         con.commit()
     return get_sandbox_order(order_id)
