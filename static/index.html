@@ -1,0 +1,493 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Live Dashboard · F&amp;O CB Scanner</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+  <script>
+    try { if (localStorage.getItem("ld-theme") === "light") document.documentElement.classList.remove("dark"); } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>LIVE DASHBOARD</h1>
+      <span class="sub" id="cbSubLabel">F&amp;O Auto Watchlist · CB 09:15–10:00</span>
+      <nav class="nav-links">
+        <a class="nav-pill active" href="/">Live</a>
+        <a class="nav-pill" href="/history">History &amp; Replay</a>
+      </nav>
+    </div>
+
+    <div class="status-wrap">
+      <span class="pill status-pill" id="statusPill"><i class="dot" id="statusDot"></i><span id="statusText">Connecting…</span></span>
+      <span class="meta-text" id="syncMeta">–</span>
+    </div>
+
+    <div class="top-actions">
+      <label class="toggle-chip" title="Auto refresh live quotes">
+        <input type="checkbox" id="autoRefresh" checked>
+        <span>Auto 15s</span>
+      </label>
+      <button class="btn" id="liveReplayBtn" type="button" title="Replay historical session in live view">▶ Replay</button>
+      <button class="btn" id="refreshBtn" type="button" title="Force full candle &amp; PD H/L sync">⟳ Sync</button>
+      <button class="btn primary" id="setupBtn" type="button">⚙ Setup</button>
+      <button class="btn" id="themeBtn" type="button">☀ Light</button>
+    </div>
+  </header>
+
+  <section class="panel replay-bar live-replay-bar" id="liveReplayBar" hidden>
+    <div class="rb-row">
+      <div class="rb-left">
+        <span class="pill" style="background:var(--blue-bg);color:var(--blue);border-color:rgba(77,124,255,0.35)">REPLAY</span>
+        <select id="lrDateSel" class="hdr-select" title="Select replay session date"></select>
+        <button class="btn primary" id="lrPlayBtn" type="button">▶ Play</button>
+        <span class="rb-clock" id="lrClock">10:00 · 45m</span>
+        <select id="lrSpeedSel" class="hdr-select" title="Replay speed">
+          <option value="900">1x</option>
+          <option value="450">2x</option>
+          <option value="220" selected>4x</option>
+          <option value="90">8x</option>
+        </select>
+      </div>
+      <input type="range" id="lrSlider" min="5" max="375" step="5" value="45">
+      <div class="rb-jumps">
+        <button class="btn-xs" data-lrjump="45" type="button">10:00</button>
+        <button class="btn-xs" data-lrjump="75" type="button">10:30</button>
+        <button class="btn-xs" data-lrjump="105" type="button">11:00</button>
+        <button class="btn-xs" data-lrjump="375" type="button">15:30</button>
+        <button class="btn-xs danger" id="lrExitBtn" type="button">✕ Back to Live</button>
+      </div>
+    </div>
+  </section>
+
+  <main class="workspace" id="workspace">
+    <!-- LEFT SIDE: Flexible Watchlist Section (no horizontal scroll) -->
+    <aside class="panel wl-panel" id="wlPanel">
+      <div class="panel-head">
+        <div class="tab-group" role="tablist">
+          <button class="tab active" id="tabAuto" type="button">Auto <span class="badge" id="autoCount">0</span></button>
+          <button class="tab" id="tabAll" type="button">All F&amp;O <span class="badge" id="allCount">0</span></button>
+          <button class="tab" id="tabCustom" type="button">Lists <span class="badge" id="customCount">0</span></button>
+        </div>
+        <button class="icon-btn" id="wlCollapse" type="button" title="Collapse / expand watchlist">◀</button>
+      </div>
+
+      <div class="wl-controls">
+        <!-- Search & Auto Watchlist Clear/Restore -->
+        <div class="search-row">
+          <input id="searchInput" type="search" placeholder="Search symbol…">
+          <button class="btn-xs" id="clearAutoBtn" type="button" title="Clear current Auto Watchlist entries">Clear</button>
+          <button class="btn-xs" id="restoreAutoBtn" type="button" title="Restore cleared Auto Watchlist entries" hidden>Restore</button>
+        </div>
+
+        <!-- Custom Watchlist Management (no confirmation popups) -->
+        <div class="custom-bar" id="customBar" hidden>
+          <div class="custom-row">
+            <select id="customListSel" title="Choose custom watchlist"></select>
+            <button class="btn-xs danger" id="delListBtn" type="button" title="Delete selected list">Delete</button>
+          </div>
+          <div class="custom-row">
+            <input id="newListName" type="text" placeholder="New list name…">
+            <button class="btn-xs primary" id="createListBtn" type="button">+ Create</button>
+          </div>
+          <div class="custom-row">
+            <input id="addStockInput" type="text" list="fnoDatalist" placeholder="Add symbol (e.g. RELIANCE)…">
+            <datalist id="fnoDatalist"></datalist>
+            <button class="btn-xs" id="addStockBtn" type="button">+ Add</button>
+          </div>
+        </div>
+
+        <!-- Independent Filters for CB, PD, 15m -->
+        <div class="filters-grid">
+          <div class="fgroup">
+            <span class="flabel">CB</span>
+            <button class="fchip active" data-fg="cb" data-fv="all" type="button">All</button>
+            <button class="fchip bull" data-fg="cb" data-fv="up" type="button">▲</button>
+            <button class="fchip bear" data-fg="cb" data-fv="down" type="button">▼</button>
+          </div>
+          <div class="fgroup">
+            <span class="flabel">PD</span>
+            <button class="fchip active" data-fg="pd" data-fv="all" type="button">All</button>
+            <button class="fchip bull" data-fg="pd" data-fv="up" type="button">▲</button>
+            <button class="fchip bear" data-fg="pd" data-fv="down" type="button">▼</button>
+          </div>
+          <div class="fgroup">
+            <span class="flabel">15m</span>
+            <button class="fchip active" data-fg="f15" data-fv="all" type="button">All</button>
+            <button class="fchip bull" data-fg="f15" data-fv="up" type="button">▲</button>
+            <button class="fchip bear" data-fg="f15" data-fv="down" type="button">▼</button>
+          </div>
+          <div class="fgroup fgroup-right">
+            <label class="fcheck" title="CB + PD + 15m all aligned">
+              <input type="checkbox" id="onlyAligned">
+              <span>Aligned</span>
+            </label>
+            <button class="btn-xs" id="resetFiltersBtn" type="button" title="Reset all filters">✕</button>
+          </div>
+        </div>
+
+        <!-- Quick Save Filtered Stocks (no confirmation dialog) -->
+        <div class="save-bar">
+          <input id="saveListName" type="text" placeholder="Save filtered to list…">
+          <button class="btn-xs" id="saveFilteredBtn" type="button" title="Save currently shown stocks into list without confirmation">Save Filtered</button>
+          <span class="shown-count" id="shownInfo">0</span>
+        </div>
+      </div>
+
+      <div class="wl-scroll">
+        <table id="wlTable">
+          <colgroup>
+            <col class="col-sym">
+            <col class="col-ltp">
+            <col class="col-chg">
+            <col class="col-p10">
+            <col class="col-scr">
+            <col class="col-cb">
+            <col class="col-pd">
+            <col class="col-f15">
+            <col class="col-lg">
+          </colgroup>
+          <thead>
+            <tr>
+              <th data-sort="symbol">Symbol</th>
+              <th data-sort="ltp" class="num">LTP</th>
+              <th data-sort="chg_pct" class="num">Chg%</th>
+              <th data-sort="post15_pct" class="num" title="Current price move % after 09:30 close (first 15m candle close)">9:30+</th>
+              <th data-sort="gradual_score" class="num" title="Positive post-9:30 strength score (e.g. -4% = 4.00)">Scr</th>
+              <th data-sort="cb_sort">CB</th>
+              <th data-sort="pd_break" class="ctr" title="Previous Day High/Low Break">PD</th>
+              <th data-sort="first_break" class="ctr" title="First 15m High/Low Break">15m</th>
+              <th data-sort="logic_status" class="ctr" title="Logic: Worked (✓) / Partial (◐) / Missed (✗)">Lg</th>
+            </tr>
+          </thead>
+          <tbody id="wlBody"></tbody>
+        </table>
+      </div>
+    </aside>
+
+    <!-- CENTER: TradingView Lightweight Chart + Overlay Controls -->
+    <section class="panel chart-panel">
+      <div class="chart-head">
+        <div class="sym-info">
+          <button class="icon-btn mobile-only" id="wlExpandMobile" type="button" title="Show Watchlist">☰</button>
+          <h2 id="chartSym">–</h2>
+          <span id="chartPrice" class="chart-price">–</span>
+          <span id="chartBadges" class="chart-badges"></span>
+        </div>
+        <div class="chart-tools">
+          <div class="layer-pills" id="layerPills">
+            <button class="pill-btn on" id="prevSessBtn" type="button" title="Include previous trading session 5m chart">Prev Day</button>
+            <button class="pill-btn on" data-layer="cb" type="button">CB Box</button>
+            <button class="pill-btn on" data-layer="pd" type="button">PD H/L</button>
+            <button class="pill-btn on" data-layer="f15" type="button">15m OR</button>
+            <button class="pill-btn on" data-layer="vwap" type="button">VWAP</button>
+            <button class="pill-btn" data-layer="ema" type="button">EMA 9/21</button>
+            <button class="pill-btn on" data-layer="vol" type="button">Vol</button>
+          </div>
+          <button class="btn" id="recenterBtn" type="button" title="Reset price auto-scale and fit candles">⌖ Recenter</button>
+        </div>
+      </div>
+
+      <div class="chart-stage">
+        <div id="chart"></div>
+        <canvas id="chartOverlay"></canvas>
+        <div id="legend" class="legend"></div>
+      </div>
+
+      <div class="chart-foot">
+        <span>Scroll/pinch to zoom · Drag to pan · ↑/↓ keys switch stocks · Indicators: 09:15–10:00 CB, PD H/L, 15m OR</span>
+      </div>
+    </section>
+
+    <!-- RIGHT: Live Gradual Leaders (Top 5 / 10) + LLM Placeholder -->
+    <aside class="panel analysis-panel" id="analysisPanel">
+      <div class="panel-head">
+        <div>
+          <div class="eyebrow">POST-15M LEADERS + LLM</div>
+          <h3>Analysis &amp; Top Leaders</h3>
+        </div>
+        <div class="topn-toggle">
+          <button class="btn-xs primary" id="top5Btn" type="button">Top 5</button>
+          <button class="btn-xs" id="top10Btn" type="button">Top 10</button>
+        </div>
+      </div>
+
+      <div class="analysis-body">
+        <div class="future-card">
+          <div class="fc-title up">▲ Live Bullish Gradual Leaders</div>
+          <div id="liveTopBull" class="live-top-list"></div>
+        </div>
+
+        <div class="future-card">
+          <div class="fc-title down">▼ Live Bearish Gradual Leaders</div>
+          <div id="liveTopBear" class="live-top-list"></div>
+        </div>
+
+        <div class="future-card">
+          <div class="fc-title">LLM Bull / Bear Bias <span class="badge soon">Later</span></div>
+          <p class="muted">Reserved for historical-pattern + live CB LLM prediction.</p>
+          <div class="placeholder-slot">Awaiting LLM Integration</div>
+        </div>
+
+        <div class="future-card">
+          <div class="fc-title">Selected Stock Snapshot</div>
+          <div class="kv-grid">
+            <div><span>PD High</span><b id="kvPdh">–</b></div>
+            <div><span>PD Low</span><b id="kvPdl">–</b></div>
+            <div><span>15m High</span><b id="kv15h">–</b></div>
+            <div><span>15m Low</span><b id="kv15l">–</b></div>
+            <div><span>CB Range</span><b id="kvCb">–</b></div>
+            <div><span>At CB Time</span><b id="kvAtCb">–</b></div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- LAST ROW: Upstox Sandbox Stock Options (Next 2 Expiries) + Order History -->
+  <section class="panel order-dock" id="orderDock">
+    <div class="panel-head od-head">
+      <div class="od-title">
+        <span class="eyebrow">STOCK OPTIONS · UPSTOX SANDBOX</span>
+        <h3 id="odSymTitle">Select a stock</h3>
+        <span class="badge" id="odSpotBadge">Spot –</span>
+        <span class="badge" id="sbTokenBadge">Sandbox: Not Set</span>
+      </div>
+      <div class="od-controls">
+        <div class="topn-toggle" id="odExpiryBtns">
+          <button class="btn-xs primary" data-exp="all" type="button">Next 2 Expiries</button>
+        </div>
+        <button class="btn-xs" id="refreshOptBtn" type="button" title="Refresh Option Chain LTP">⟳ Chain</button>
+        <select id="posRefreshSel" class="hdr-select" title="Auto-refresh ONLY active placed position contract prices">
+          <option value="0">Pos Refresh: Off</option>
+          <option value="2">Pos LTP: 2s</option>
+          <option value="3" selected>Pos LTP: 3s</option>
+          <option value="5">Pos LTP: 5s</option>
+          <option value="10">Pos LTP: 10s</option>
+          <option value="15">Pos LTP: 15s</option>
+        </select>
+        <button class="btn-xs" id="refreshPosBtn" type="button" title="Refresh ONLY active placed position contract prices">⟳ Pos LTP</button>
+        <button class="btn-xs" id="refreshOrdBtn" type="button" title="Refresh Order History table">⟳ Orders</button>
+        <button class="btn-xs" id="toggleDockBtn" type="button">▾ Hide</button>
+      </div>
+    </div>
+
+    <div class="od-grid" id="orderDockBody">
+      <!-- Left: Next 2 Expiry Multi-Contracts + Buy/Sell Order Placement -->
+      <div class="od-col">
+        <div class="opt-chain-wrap">
+          <table id="optChainTable">
+            <thead>
+              <tr>
+                <th>Expiry</th>
+                <th>Call (CE) · LTP</th>
+                <th class="ctr">Strike</th>
+                <th>Put (PE) · LTP</th>
+                <th class="num">Lot</th>
+              </tr>
+            </thead>
+            <tbody id="optChainBody">
+              <tr><td colspan="5" class="muted" style="text-align:center;padding:18px">Click any stock above to load next 2 expiries…</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <form class="order-ticket" id="sandboxOrderForm">
+          <div class="ot-top">
+            <span class="ot-contract" id="otSelectedTxt">Click a CE or PE contract above</span>
+            <div class="side-toggle">
+              <button class="btn-side buy active" id="sbBuyBtn" type="button">BUY</button>
+              <button class="btn-side sell" id="sbSellBtn" type="button">SELL</button>
+            </div>
+          </div>
+          <div class="ot-fields">
+            <div class="ot-field">
+              <label for="sbLots">Lots (<span id="sbQtyPreview">Qty 0</span>)</label>
+              <input id="sbLots" type="number" min="1" step="1" value="1" style="width:88px">
+            </div>
+            <div class="ot-field">
+              <label for="sbProduct">Product</label>
+              <select id="sbProduct">
+                <option value="I" selected>Intraday (MIS)</option>
+                <option value="D">Delivery (NRML)</option>
+              </select>
+            </div>
+            <div class="ot-field">
+              <label for="sbOrderType">Type</label>
+              <select id="sbOrderType">
+                <option value="MARKET" selected>MARKET</option>
+                <option value="LIMIT">LIMIT</option>
+              </select>
+            </div>
+            <div class="ot-field" id="sbPriceWrap" hidden>
+              <label for="sbLimitPrice">Price ₹</label>
+              <input id="sbLimitPrice" type="number" min="0.05" step="0.05" placeholder="0.00" style="width:82px">
+            </div>
+            <button class="btn primary" id="placeSandboxBtn" type="submit">Place Sandbox Order</button>
+          </div>
+          <div class="ot-msg" id="sbOrderMsg"></div>
+        </form>
+      </div>
+
+      <!-- Right: Watch Order History & Live P&L -->
+      <div class="od-col">
+        <div class="ord-hist-wrap">
+          <table id="ordHistTable">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Contract</th>
+                <th>Side</th>
+                <th class="num">Qty</th>
+                <th class="num">Price</th>
+                <th class="num">LTP</th>
+                <th class="num">P&amp;L</th>
+                <th class="ctr">Status</th>
+                <th class="ctr">Action</th>
+              </tr>
+            </thead>
+            <tbody id="ordHistBody">
+              <tr><td colspan="9" class="muted" style="text-align:center;padding:18px">No sandbox orders yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div id="toastContainer" class="toast-container"></div>
+
+  <!-- Unified Setup Modal: Upstox Token + Alert Settings -->
+  <div id="setupModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="setupTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <div>
+          <h2 id="setupTitle">Dashboard Setup</h2>
+          <p class="muted">Configure Upstox live connection and Auto Watchlist alerts. All settings persist across refresh.</p>
+        </div>
+        <button class="icon-btn" id="closeSetup" type="button" aria-label="Close">✕</button>
+      </div>
+
+      <div class="setup-tabs">
+        <button class="tab active" id="stTabUpstox" type="button">Upstox API</button>
+        <button class="tab" id="stTabSandbox" type="button">Sandbox Options API</button>
+        <button class="tab" id="stTabAlerts" type="button">CB Time &amp; Alerts</button>
+      </div>
+
+      <div id="stPaneUpstox">
+        <div class="mode-switch">
+          <button class="mode-btn" id="modeUpstox" type="button">
+            <strong>Upstox API (Live)</strong>
+            <small>Real NSE F&amp;O 5m candles + live batch quotes</small>
+          </button>
+          <button class="mode-btn" id="modeMock" type="button">
+            <strong>Demo / Mock Mode</strong>
+            <small>Simulated IST session for testing after hours</small>
+          </button>
+        </div>
+
+        <ol class="steps">
+          <li>Open <a href="https://account.upstox.com/developer/apps" target="_blank" rel="noopener">account.upstox.com/developer/apps</a> and log in.</li>
+          <li>Choose the <strong>Analytics</strong> tab and click <strong>Generate Token</strong> (read-only, free, valid 1 year) — or paste your daily OAuth Access Token.</li>
+          <li>Paste the token below and click <strong>Test &amp; Save</strong>.</li>
+        </ol>
+
+        <form id="upstoxForm">
+          <label for="upstoxToken">Upstox Access / Analytics Token</label>
+          <textarea id="upstoxToken" rows="3" placeholder="Paste your Bearer token here…"></textarea>
+          <div id="setupMsg" class="setup-msg"></div>
+          <div class="modal-actions">
+            <button class="btn primary" id="saveTokenBtn" type="submit">Test &amp; Save</button>
+            <button class="btn danger" id="forgetTokenBtn" type="button">Clear Saved Token</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="stPaneSandbox" hidden>
+        <ol class="steps">
+          <li>Open <a href="https://account.upstox.com/developer/apps" target="_blank" rel="noopener">Upstox Developer Console</a> → <strong>Sandbox</strong> section and create/select a Sandbox app.</li>
+          <li>Generate your <strong>Sandbox Access Token</strong> (separate from Live Market Data token).</li>
+          <li>Orders placed from the bottom Option Dock route strictly to <code>api-sandbox.upstox.com</code> (zero real money).</li>
+        </ol>
+        <form id="sandboxTokenForm">
+          <label for="upstoxSandboxToken">Upstox Sandbox Access Token</label>
+          <textarea id="upstoxSandboxToken" rows="3" placeholder="Paste your Sandbox Bearer token here…"></textarea>
+          <div id="sbSetupMsg" class="setup-msg"></div>
+          <div class="modal-actions">
+            <button class="btn primary" id="saveSandboxTokenBtn" type="submit">Save Sandbox Token</button>
+            <button class="btn danger" id="forgetSandboxTokenBtn" type="button">Clear Sandbox Token</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="stPaneAlerts" hidden>
+        <div class="alert-settings">
+          <div class="setting-row">
+            <div>
+              <strong>CB Range Start / End Time</strong>
+              <small>Default 09:15–10:00. Breakout fires on first closed 5m candle after End time.</small>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center">
+              <select id="cbStartSel" title="CB Start"></select>
+              <span>–</span>
+              <select id="cbEndSel" title="CB End"></select>
+            </div>
+          </div>
+
+          <label class="setting-row">
+            <div>
+              <strong>Include Previous Session on Chart</strong>
+              <small>Show prior day 5m candles beside current session on the chart</small>
+            </div>
+            <input type="checkbox" id="chartPrevSel">
+          </label>
+
+          <label class="setting-row">
+            <div>
+              <strong>Enable Auto Watchlist Alerts</strong>
+              <small>Show toast popups when a stock enters Auto Watchlist after CB end</small>
+            </div>
+            <input type="checkbox" id="alEnabled">
+          </label>
+
+          <label class="setting-row">
+            <div>
+              <strong>Sound Beep</strong>
+              <small>Play a short audio chime on new matches</small>
+            </div>
+            <input type="checkbox" id="alSound">
+          </label>
+
+          <label class="setting-row">
+            <div>
+              <strong>Browser Desktop Notifications</strong>
+              <small>Send OS notification when browser permission is granted</small>
+            </div>
+            <input type="checkbox" id="alDesktop">
+          </label>
+
+          <div class="setting-row">
+            <div>
+              <strong>Alert Trigger Condition</strong>
+              <small>Choose whether alerts fire on any CB or only when CB + PD + 15m align</small>
+            </div>
+            <select id="alCondition">
+              <option value="cb">Any CB (after 10:00)</option>
+              <option value="aligned">CB + PD + 15m Aligned</option>
+            </select>
+          </div>
+          <div id="alertSaveMsg" class="setup-msg ok"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="indicators.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

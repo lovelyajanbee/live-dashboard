@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>History &amp; Replay · F&amp;O CB Analysis</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+  <script>
+    try { if (localStorage.getItem("ld-theme") === "light") document.documentElement.classList.remove("dark"); } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>HISTORY &amp; REPLAY</h1>
+      <span class="sub">Precomputed EOD · 10:00–11:00 AM CB Analysis</span>
+      <nav class="nav-links">
+        <a class="nav-pill" href="/">Live</a>
+        <a class="nav-pill active" href="/history">History &amp; Replay</a>
+      </nav>
+    </div>
+
+    <div class="status-wrap">
+      <select id="dateSelect" class="hdr-select" title="Select historical trading session"></select>
+      <select id="histCbEnd" class="hdr-select" title="CB End Time (default 10:00)"></select>
+      <span class="pill" id="histSummaryPill">–</span>
+    </div>
+
+    <div class="top-actions">
+      <button class="btn" id="syncYahooBtn" type="button" title="Fetch recent 5m &amp; daily bars from Yahoo Finance / Upstox and compute EOD once">⟳ Sync Past Days</button>
+      <button class="btn" id="themeBtn" type="button">☀ Light</button>
+    </div>
+  </header>
+
+  <main class="hist-page">
+    <!-- Playback Controls Bar (mirrors reference Smart Money Replay) -->
+    <section class="panel replay-bar">
+      <div class="rb-row">
+        <div class="rb-left">
+          <button class="btn primary" id="rpPlayBtn" type="button">▶ Play Replay</button>
+          <button class="btn" id="rpEodBtn" type="button" title="Jump back to full precomputed EOD view">EOD View</button>
+          <span class="rb-clock" id="rpClock">EOD 15:30</span>
+          <select id="rpSpeed" class="hdr-select" title="Playback speed">
+            <option value="1">1x</option>
+            <option value="2" selected>2x</option>
+            <option value="4">4x</option>
+            <option value="8">8x</option>
+          </select>
+        </div>
+
+        <input id="rpSlider" type="range" min="5" max="375" step="5" value="375" aria-label="Session replay time">
+
+        <div class="rb-jumps">
+          <button class="btn-xs" data-jump="45" type="button">10:00</button>
+          <button class="btn-xs" data-jump="75" type="button">10:30</button>
+          <button class="btn-xs" data-jump="105" type="button">11:00</button>
+          <button class="btn-xs" data-jump="375" type="button">15:30</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- BY EOD Top 10 Stocks (5 Bullish + 5 Bearish on separate lines) -->
+    <section class="panel eod-scorecard" id="eodScorecard">
+      <div>
+        <div class="eyebrow">EOD TOP 5 BULLISH &amp; TOP 5 BEARISH · POST-15M LEADERS</div>
+        <strong>EOD Benchmark · Did CB + PD + 15m Logic Work?</strong>
+      </div>
+      <div class="sc-pills" id="scorecardPills"></div>
+      <button class="btn-xs" id="toggleEodBtn" type="button">▴ Hide Details</button>
+    </section>
+
+    <section class="top3-grid">
+      <div class="panel top3-section">
+        <div class="panel-head eod-sec-head">
+          <div>
+            <div class="eyebrow">EOD TOP 5 BULLISH · POST-15M LEADERS</div>
+            <h3 class="up">▲ Top 5 Bullish</h3>
+          </div>
+          <span class="badge" id="bull1011Badge">10–11 CB ▲: 0</span>
+        </div>
+        <div class="cards-row" id="top5BullCards"></div>
+      </div>
+
+      <div class="panel top3-section">
+        <div class="panel-head eod-sec-head">
+          <div>
+            <div class="eyebrow">EOD TOP 5 BEARISH · POST-15M LEADERS</div>
+            <h3 class="down">▼ Top 5 Bearish</h3>
+          </div>
+          <span class="badge" id="bear1011Badge">10–11 CB ▼: 0</span>
+        </div>
+        <div class="cards-row" id="top5BearCards"></div>
+      </div>
+    </section>
+
+    <!-- Replay Leaders Strip (visible only during playback: Top 5 Bullish & Top 5 Bearish) -->
+    <section class="panel rp-leaders-panel" id="replayLeadersBar" hidden>
+      <div class="panel-head">
+        <div>
+          <div class="eyebrow" id="rpLeadersTitle">REPLAY LEADERS AT 10:00 (CLICK TO INSPECT CHART)</div>
+          <h3>Top 5 Bullish &amp; Top 5 Bearish at Replay Time</h3>
+        </div>
+      </div>
+      <div class="rp-leaders-wrap">
+        <div class="rp-leaders-row">
+          <span class="rp-side-lbl up">▲ TOP 5 BULLISH</span>
+          <div class="rp-leaders-grid" id="rpLeadersBull"></div>
+        </div>
+        <div class="rp-leaders-row">
+          <span class="rp-side-lbl down">▼ TOP 5 BEARISH</span>
+          <div class="rp-leaders-grid" id="rpLeadersBear"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 10:00 - 11:00 AM (and Session) Signal Count Strip -->
+    <section class="panel timeline-panel">
+      <div class="panel-head">
+        <div>
+          <div class="eyebrow">MARKET REACTION BY TIMESTAMP</div>
+          <h3>CB Signal Count by Time <span class="muted" style="font-weight:500;font-size:11.5px">(click a timestamp to filter watchlist)</span></h3>
+        </div>
+        <button class="btn-xs" id="clearTimeFilter" type="button" hidden>Clear Time Filter</button>
+      </div>
+      <div class="timeline-strip" id="timelineStrip"></div>
+    </section>
+
+    <!-- Full Watchlist (All Stocks - Click any row to pop open Chart Modal) -->
+    <section class="panel hist-wl-panel">
+      <div class="panel-head hist-wl-head">
+        <div class="hist-wl-title">
+          <h3>Watchlist · All F&amp;O Stocks <span class="badge" id="histShownCount">0</span></h3>
+          <span class="muted" style="font-size:11px">Click any stock or leader card to open chart · Chart hidden by default</span>
+        </div>
+        <div class="hist-filters">
+          <input id="hSearch" type="search" placeholder="Search symbol…">
+          <button class="fchip active" data-hf="all" type="button">All</button>
+          <button class="fchip" data-hf="cb1015" type="button">+15m CB</button>
+          <button class="fchip" data-hf="cb1011" type="button">+1h CB</button>
+          <button class="fchip bull" data-hf="top10bull" type="button">Top 10 ▲</button>
+          <button class="fchip bear" data-hf="top10bear" type="button">Top 10 ▼</button>
+          <button class="fchip" data-hf="aligned" type="button">CB+PD+15m @ CB</button>
+        </div>
+      </div>
+
+      <div class="hist-table-wrap">
+        <table id="histTable">
+          <thead>
+            <tr>
+              <th data-hsort="symbol">Symbol</th>
+              <th data-hsort="close" class="num">Price</th>
+              <th data-hsort="chg_pct" class="num">Day %</th>
+              <th data-hsort="post15_pct" class="num" title="Current price move % after 09:30 close (first 15m candle close)">9:30+ %</th>
+              <th data-hsort="gradual_score" class="num" title="Positive post-9:30 score (e.g. -4% bear move = 4.00)">Score</th>
+              <th data-hsort="cb_sort">CB</th>
+              <th data-hsort="pd_at_cb" class="ctr" title="Was PD break active at CB time">PD @ CB</th>
+              <th data-hsort="first_at_cb" class="ctr" title="Was 15m break active at CB time">15m @ CB</th>
+              <th data-hsort="pd_break" class="ctr">PD Now</th>
+              <th data-hsort="first_break" class="ctr">15m Now</th>
+              <th data-hsort="logic_status" class="ctr" title="Did CB + PD + 15m condition work">Logic</th>
+            </tr>
+          </thead>
+          <tbody id="histBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Pop-up Chart Modal (appears ONLY on click of a stock) -->
+  <div id="chartModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="mSym">
+    <div class="modal-box modal-chart-box">
+      <div class="modal-head">
+        <div class="sym-info">
+          <h2 id="mSym">–</h2>
+          <span id="mPrice" class="chart-price">–</span>
+          <span id="mBadges" class="chart-badges"></span>
+        </div>
+        <div class="chart-tools">
+          <div class="layer-pills" id="mLayerPills">
+            <button class="pill-btn on" id="mPrevSessBtn" type="button" title="Include previous trading session 5m chart">Prev Day</button>
+            <button class="pill-btn on" data-layer="cb" type="button">CB Box</button>
+            <button class="pill-btn on" data-layer="pd" type="button">PD H/L</button>
+            <button class="pill-btn on" data-layer="f15" type="button">15m OR</button>
+            <button class="pill-btn on" data-layer="vwap" type="button">VWAP</button>
+            <button class="pill-btn" data-layer="ema" type="button">EMA 9/21</button>
+            <button class="pill-btn on" data-layer="vol" type="button">Vol</button>
+          </div>
+          <button class="icon-btn" id="closeChartModal" type="button" aria-label="Close">✕</button>
+        </div>
+      </div>
+      <div class="chart-stage modal-chart-stage">
+        <div id="mChart"></div>
+        <canvas id="mOverlay"></canvas>
+        <div id="mLegend" class="legend"></div>
+      </div>
+      <div class="chart-foot" id="mFoot">Esc or click outside to close</div>
+    </div>
+  </div>
+
+  <script src="indicators.js"></script>
+  <script src="history.js"></script>
+</body>
+</html>

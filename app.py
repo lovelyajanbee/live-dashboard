@@ -1,0 +1,1015 @@
+"""Live F&O Stock Dashboard: Upstox live data, after-10:00 AM Auto Watchlist, CB/PD/15m chart overlays."""
+import json
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from flask import Flask, jsonify, request, send_from_directory
+
+import history_engine as HE
+from providers import (
+    DATA,
+    IST,
+    MockProvider,
+    TokenRejectedError,
+    UpstoxProvider,
+    UpstoxSandboxClient,
+    load_fno_symbols,
+    load_settings,
+    save_settings,
+    validate_upstox_token,
+)
+
+HERE = Path(__file__).resolve().parent
+PREV_HL_CACHE = DATA / "prev_hl.json"
+
+CB_START = (9, 15)
+CB_END = (10, 0)         # inclusive: 10:00-10:05 candle is inside the consolidation box
+FIRST_START = (9, 15)
+FIRST_END = (9, 30)      # first 15 mins: 9:15, 9:20, 9:25 candles
+CANDLE_SECS = 300
+
+
+def load_env():
+    env_path = HERE / ".env"
+    if env_path.exists():
+        for line in env_path.read_text().splitlines():
+            line = line.split("#")[0].strip()
+            if "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+
+
+load_env()
+PORT = int(os.environ.get("PORT", "8820"))
+RATE_PER_SEC = float(os.environ.get("RATE_PER_SEC", "8"))
+
+lock = threading.Lock()
+wake_event = threading.Event()
+sync_lock = threading.Lock()
+
+symbols: list[str] = []
+keys: dict[str, str] = {}
+provider = MockProvider()
+candles: dict[str, list[list]] = {}     # sym -> [[t, o, h, l, c, v], ...]
+prev_hl: dict[str, dict] = {}           # sym -> {"for", "date", "high", "low", "close"}
+ltp: dict[str, float] = {}              # sym -> latest price
+auto_seen: dict[str, dict] = {}         # session_date -> {sym: first_detected_meta}
+
+state = {
+    "mode": "mock",
+    "has_token": False,
+    "has_sandbox_token": False,
+    "market_open": False,
+    "symbols_count": 0,
+    "last_candle_sync": None,
+    "last_ltp_sync": None,
+    "last_error": None,
+    "token_error": None,
+    "pd_loaded": 0,
+    "pd_total": 0,
+    "pd_error": None,
+    "syncing": False,
+}
+
+
+def market_open(now=None) -> bool:
+    now = now or datetime.now(IST)
+    return now.weekday() < 5 and (9, 15) <= (now.hour, now.minute) < (15, 31)
+
+
+def hm(ts: int) -> tuple[int, int]:
+    d = datetime.fromtimestamp(ts, IST)
+    return (d.hour, d.minute)
+
+
+def pmap(fn, items, workers=6):
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        return list(ex.map(fn, items))
+
+
+def _load_prev_cache():
+    if PREV_HL_CACHE.exists():
+        try:
+            raw = json.loads(PREV_HL_CACHE.read_text())
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+    return {}
+
+
+def _save_prev_cache(data: dict):
+    try:
+        PREV_HL_CACHE.write_text(json.dumps(data))
+    except Exception:
+        pass
+
+
+def _resolve_config():
+    settings = load_settings()
+    token = (settings.get("upstox_token") or os.environ.get("UPSTOX_ACCESS_TOKEN") or "").strip()
+    env_src = os.environ.get("DATA_SOURCE", "auto").lower()
+    mode = settings.get("mode")
+    if mode not in ("upstox", "mock"):
+        mode = "mock" if env_src == "mock" else ("upstox" if token else "mock")
+    if mode == "upstox" and not token:
+        mode = "mock"
+    return mode, token
+
+
+def _sandbox_token() -> str:
+    s = load_settings()
+    return (s.get("upstox_sandbox_token") or os.environ.get("UPSTOX_SANDBOX_TOKEN") or "").strip()
+
+
+def init_provider():
+    global provider, symbols, keys, candles, ltp, prev_hl
+    mode, token = _resolve_config()
+    sb_tok = _sandbox_token()
+    fno = load_fno_symbols()
+    new_provider = UpstoxProvider(token, RATE_PER_SEC) if mode == "upstox" else MockProvider()
+    mapped, missing = new_provider.load_instruments(fno)
+    loaded_syms = [s for s in fno if s in mapped]
+    cached_pd = _load_prev_cache() if mode == "upstox" else {}
+    with lock:
+        provider = new_provider
+        keys = mapped
+        symbols = loaded_syms
+        candles = {}
+        ltp = {}
+        prev_hl = cached_pd
+        auto_seen.clear()
+        state.update(
+            mode=mode,
+            has_token=bool(token),
+            has_sandbox_token=bool(sb_tok),
+            symbols_count=len(loaded_syms),
+            pd_total=len(loaded_syms),
+            pd_loaded=0,
+            pd_error=None,
+            last_error=None,
+            token_error=None,
+            last_candle_sync=None,
+            last_ltp_sync=None,
+        )
+    if missing:
+        print(f"Skipped {len(missing)} symbols not mapped on NSE_EQ")
+
+
+def session_date(sym: str):
+    c = candles.get(sym)
+    return datetime.fromtimestamp(c[-1][0], IST).date() if c else datetime.now(IST).date()
+
+
+def sync_candles():
+    with lock:
+        cur_syms = list(symbols)
+        cur_keys = dict(keys)
+        cur_prov = provider
+
+    def one(sym):
+        try:
+            bars = cur_prov.intraday_5m(cur_keys[sym])
+            if bars:
+                d = datetime.fromtimestamp(bars[-1][0], IST).date()
+                bars = [x for x in bars if datetime.fromtimestamp(x[0], IST).date() == d]
+            with lock:
+                candles[sym] = bars
+        except TokenRejectedError as e:
+            state["token_error"] = str(e)
+            state["last_error"] = str(e)
+        except Exception as e:
+            state["last_error"] = f"{sym}: {e}"
+
+    pmap(one, cur_syms)
+    state["last_candle_sync"] = datetime.now(IST).isoformat(timespec="seconds")
+
+
+def sync_prev_day():
+    with lock:
+        cur_syms = list(symbols)
+        cur_keys = dict(keys)
+        cur_prov = provider
+
+    def missing_list():
+        out = []
+        for s in cur_syms:
+            today = str(session_date(s))
+            p = prev_hl.get(s)
+            if not (p and p.get("for") == today):
+                out.append(s)
+        return out
+
+    for attempt in range(3):
+        if state["token_error"]:
+            break
+        todo = missing_list()
+        if not todo:
+            break
+
+        def one(sym):
+            try:
+                today = session_date(sym)
+                for t, o, h, l, cl, v in reversed(cur_prov.daily(cur_keys[sym])):
+                    d = datetime.fromtimestamp(t, IST).date()
+                    if d < today:
+                        with lock:
+                            prev_hl[sym] = {"for": str(today), "date": str(d), "high": h, "low": l, "close": cl}
+                        return
+                state["pd_error"] = f"{sym}: no prior daily candle"
+            except TokenRejectedError as e:
+                state["token_error"] = str(e)
+                state["pd_error"] = str(e)
+            except Exception as e:
+                state["pd_error"] = f"{sym}: {e}"
+
+        pmap(one, todo)
+        if attempt < 2 and not state["token_error"]:
+            time.sleep(1.5)
+
+    todo = missing_list()
+    state["pd_loaded"] = len(cur_syms) - len(todo)
+    state["pd_total"] = len(cur_syms)
+    if not todo:
+        state["pd_error"] = None
+    if state["mode"] == "upstox":
+        with lock:
+            _save_prev_cache(dict(prev_hl))
+
+
+def sync_ltp():
+    with lock:
+        cur_syms = list(symbols)
+        cur_keys = dict(keys)
+        cur_prov = provider
+    if not cur_syms or state["token_error"]:
+        return
+    try:
+        req_keys = [cur_keys[s] if state["mode"] == "upstox" else s for s in cur_syms]
+        q = cur_prov.ltp(req_keys)
+        with lock:
+            ltp.update(q)
+        state["last_ltp_sync"] = datetime.now(IST).isoformat(timespec="seconds")
+        state["last_error"] = None
+    except TokenRejectedError as e:
+        state["token_error"] = str(e)
+        state["last_error"] = str(e)
+    except Exception as e:
+        state["last_error"] = f"ltp: {e}"
+
+
+def _persist_today_to_history():
+    try:
+        cb_start, cb_end = _cb_window_from_prefs()
+        with lock:
+            snap_c = {s: [list(b) for b in bars] for s, bars in candles.items() if bars}
+            snap_p = {s: dict(v) for s, v in prev_hl.items() if v}
+        if snap_c:
+            HE.persist_session_snapshot(snap_c, snap_p)
+            latest_day = max(str(datetime.fromtimestamp(bars[-1][0], IST).date()) for bars in snap_c.values())
+            HE.compute_day_once(latest_day, force=True, cb_start=cb_start, cb_end=cb_end)
+    except Exception as e:
+        print(f"history snapshot error: {e}", flush=True)
+
+
+def full_sync():
+    if not sync_lock.acquire(blocking=False):
+        return
+    try:
+        state["syncing"] = True
+        state["token_error"] = None
+        sync_candles()
+        if not state["token_error"]:
+            sync_prev_day()
+        if not state["token_error"]:
+            sync_ltp()
+        if not state["token_error"]:
+            _persist_today_to_history()
+    finally:
+        state["syncing"] = False
+        sync_lock.release()
+
+
+def background_loop():
+    state["market_open"] = market_open()
+    full_sync()
+    while True:
+        now = datetime.now(IST)
+        nxt = now.replace(second=5, microsecond=0, minute=now.minute - now.minute % 5) + timedelta(minutes=5)
+        wait_secs = max(1.0, (nxt - now).total_seconds())
+        if wake_event.wait(wait_secs):
+            wake_event.clear()
+            state["market_open"] = market_open()
+            full_sync()
+            continue
+        state["market_open"] = market_open()
+        if state["market_open"] and not state["token_error"]:
+            sync_candles()
+            sync_ltp()
+            sync_prev_day()
+            _persist_today_to_history()
+
+
+# ---------- Indicator / Condition Calculations (shared with history_engine) ----------
+def compute_symbol_metrics(sym: str, bars: list[list], p_hl: dict | None, live_px: float | None, cb_start=None, cb_end=None):
+    if cb_start is None or cb_end is None:
+        cb_start, cb_end = _cb_window_from_prefs()
+    res = HE.analyze_bars(sym, bars, p_hl, cutoff_min=None, live_px=live_px, require_closed_cb=True, cb_start=cb_start, cb_end=cb_end)
+    if not res:
+        ph, pl = (p_hl["high"], p_hl["low"]) if p_hl else (None, None)
+        pc = p_hl.get("close") if p_hl else None
+        return {
+            "symbol": sym,
+            "ltp": round(live_px, 2) if live_px is not None else None,
+            "open": None, "high": None, "low": None,
+            "prev_high": round(ph, 2) if ph is not None else None,
+            "prev_low": round(pl, 2) if pl is not None else None,
+            "prev_close": round(pc, 2) if pc is not None else None,
+            "first_high": None, "first_low": None, "first_side": None, "discarded": False,
+            "cb_high": None, "cb_low": None, "cb_start_ts": None, "cb_end_ts": None,
+            "pd_break": None, "first_break": None, "both_up": False, "both_down": False,
+            "cb": None, "cb_time": None, "cb_ts": None, "cb_level": None,
+            "cb_in_10_15": False, "cb_in_10_11": False,
+            "pd_time": None, "first_time": None,
+            "pd_at_cb": None, "first_at_cb": None,
+            "aligned_at_cb": False, "aligned_live": False, "logic_status": "missed",
+            "auto_matched": False, "auto_detected_at": None,
+            "chg_pct": None, "open_pct": None, "post10_pct": None,
+            "post15_pct": None, "gradual_score": 0.0,
+            "candles": 0,
+        }
+
+    cb_side = res["cb"]
+    pd_break = res["pd_break"]
+    first_break = res["first_break"]
+
+    # Track Auto Watchlist entry (after 10:00 AM condition met)
+    sess = str(datetime.fromtimestamp(bars[-1][0], IST).date())
+    day_bucket = auto_seen.setdefault(sess, {})
+    if cb_side:
+        if sym not in day_bucket:
+            day_bucket[sym] = {
+                "detected_at": datetime.now(IST).strftime("%H:%M:%S"),
+                "cb_time": res["cb_time"],
+                "cb_ts": res["cb_ts"],
+                "side": cb_side,
+            }
+    auto_meta = day_bucket.get(sym)
+
+    return {
+        **res,
+        "ltp": res["close"],
+        "both_up": pd_break == "up" and first_break == "up",
+        "both_down": pd_break == "down" and first_break == "down",
+        "aligned_live": bool(cb_side and pd_break == cb_side and first_break == cb_side),
+        "auto_matched": bool(cb_side),
+        "auto_detected_at": auto_meta["detected_at"] if auto_meta else None,
+        "candles": res["bars"],
+    }
+
+
+# ---------- Flask App ----------
+app = Flask(__name__, static_folder=str(HERE / "static"), static_url_path="")
+
+
+def _is_local_request() -> bool:
+    host = (request.host or "").split(":")[0]
+    return host in ("127.0.0.1", "localhost")
+
+
+@app.get("/")
+def index():
+    return send_from_directory(app.static_folder, "index.html")
+
+
+DEFAULT_PREFS = {
+    "theme": "dark",
+    "auto_refresh": True,
+    "alerts": {
+        "enabled": True,
+        "sound": True,
+        "desktop": False,
+        "condition": "cb",
+    },
+    "layers": {"cb": True, "pd": True, "f15": True, "vwap": True, "ema": False, "vol": True},
+    "active_list": "auto",
+    "filters": {"cb": "all", "pd": "all", "f15": "all", "aligned": False},
+    "sort_key": "cb_time",
+    "sort_dir": -1,
+    "top_n": 5,
+    "eod_expanded": True,
+    "order_dock_open": True,
+    "pos_refresh_sec": 3,
+    "cb_start": "09:15",
+    "cb_end": "10:00",
+    "chart_prev_session": True,
+    "custom_lists": {},
+    "cleared_auto": {"date": "", "items": {}},
+}
+
+
+def _cb_window_from_prefs(prefs: dict | None = None) -> tuple[tuple[int, int], tuple[int, int]]:
+    p = prefs or get_prefs()
+    s = HE.parse_hhmm(p.get("cb_start"), (9, 15))
+    e = HE.parse_hhmm(p.get("cb_end"), (10, 0))
+    if s > e:
+        s = (9, 15)
+    return s, e
+
+
+def get_prefs() -> dict:
+    raw = load_settings().get("prefs") or {}
+    merged = {
+        **DEFAULT_PREFS,
+        **raw,
+        "alerts": {**DEFAULT_PREFS["alerts"], **(raw.get("alerts") or {})},
+        "layers": {**DEFAULT_PREFS["layers"], **(raw.get("layers") or {})},
+        "filters": {**DEFAULT_PREFS["filters"], **(raw.get("filters") or {})},
+        "custom_lists": dict(raw.get("custom_lists") or {}),
+        "cleared_auto": dict(raw.get("cleared_auto") or {"date": "", "items": {}}),
+    }
+    merged["top_n"] = 10 if merged.get("top_n") == 10 else 5
+    return merged
+
+
+def update_prefs(patch: dict) -> dict:
+    cur = get_prefs()
+    cb_changed = False
+    for k, v in patch.items():
+        if k in ("alerts", "layers", "filters") and isinstance(v, dict):
+            cur[k] = {**cur.get(k, {}), **v}
+        elif k in ("cb_start", "cb_end"):
+            parsed = HE.parse_hhmm(v, (9, 15) if k == "cb_start" else (10, 0))
+            norm = HE.fmt_hhmm(parsed)
+            if cur.get(k) != norm:
+                cb_changed = True
+            cur[k] = norm
+        elif k in DEFAULT_PREFS:
+            cur[k] = v
+    s, e = HE.parse_hhmm(cur.get("cb_start"), (9, 15)), HE.parse_hhmm(cur.get("cb_end"), (10, 0))
+    if s > e:
+        cur["cb_start"] = "09:15"
+    if cb_changed:
+        with lock:
+            auto_seen.clear()
+    cur["top_n"] = 10 if cur.get("top_n") == 10 else 5
+    save_settings({"prefs": cur})
+    return cur
+
+
+@app.get("/api/status")
+def api_status():
+    with lock:
+        return jsonify({**state, "prefs": get_prefs(), "now": datetime.now(IST).isoformat(timespec="seconds")})
+
+
+@app.get("/api/prefs")
+def api_get_prefs():
+    return jsonify({"ok": True, "prefs": get_prefs()})
+
+
+@app.post("/api/prefs")
+def api_save_prefs():
+    if not _is_local_request():
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    body = request.get_json(silent=True) or {}
+    return jsonify({"ok": True, "prefs": update_prefs(body)})
+
+
+@app.post("/api/auto/clear")
+def api_auto_clear():
+    if not _is_local_request():
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    body = request.get_json(silent=True) or {}
+    today = str(datetime.now(IST).date())
+    prefs = get_prefs()
+    cleared = prefs.get("cleared_auto") or {}
+    items = dict(cleared.get("items") or {}) if cleared.get("date") == today else {}
+    cb_start, cb_end = _cb_window_from_prefs(prefs)
+    with lock:
+        for s in symbols:
+            bars = candles.get(s) or []
+            res = HE.analyze_bars(s, bars, None, require_closed_cb=True, cb_start=cb_start, cb_end=cb_end)
+            if res and res.get("cb_ts"):
+                if not body.get("symbols") or s in body["symbols"]:
+                    items[s] = res["cb_ts"]
+    saved = update_prefs({"cleared_auto": {"date": today, "items": items}})
+    return jsonify({"ok": True, "prefs": saved})
+
+
+@app.post("/api/auto/restore")
+def api_auto_restore():
+    if not _is_local_request():
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    saved = update_prefs({"cleared_auto": {"date": "", "items": {}}})
+    return jsonify({"ok": True, "prefs": saved})
+
+
+@app.post("/api/settings/upstox")
+def api_save_upstox():
+    if not _is_local_request():
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    body = request.get_json(silent=True) or {}
+    token = (body.get("token") or "").strip()
+    ok, msg = validate_upstox_token(token)
+    if not ok:
+        return jsonify({"ok": False, "error": msg}), 400
+    save_settings({"upstox_token": token, "mode": "upstox"})
+    init_provider()
+    wake_event.set()
+    return jsonify({"ok": True, "message": msg, "state": dict(state)})
+
+
+@app.post("/api/settings/mode")
+def api_set_mode():
+    if not _is_local_request():
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    body = request.get_json(silent=True) or {}
+    mode = body.get("mode")
+    if mode not in ("upstox", "mock"):
+        return jsonify({"ok": False, "error": "Invalid mode"}), 400
+    settings = load_settings()
+    token = (settings.get("upstox_token") or os.environ.get("UPSTOX_ACCESS_TOKEN") or "").strip()
+    if mode == "upstox" and not token:
+        return jsonify({"ok": False, "error": "Save an Upstox token first."}), 400
+    save_settings({"mode": mode})
+    init_provider()
+    wake_event.set()
+    return jsonify({"ok": True, "state": dict(state)})
+
+
+@app.post("/api/settings/forget")
+def api_forget_upstox():
+    if not _is_local_request():
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    save_settings({"upstox_token": "", "mode": "mock"})
+    init_provider()
+    wake_event.set()
+    return jsonify({"ok": True, "state": dict(state)})
+
+
+@app.post("/api/settings/sandbox")
+def api_save_sandbox():
+    if not _is_local_request():
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    body = request.get_json(silent=True) or {}
+    if body.get("forget"):
+        token = ""
+    else:
+        token = (body.get("token") or "").strip()
+        if not token:
+            return jsonify({"ok": False, "error": "Sandbox token cannot be empty."}), 400
+    save_settings({"upstox_sandbox_token": token})
+    with lock:
+        state["has_sandbox_token"] = bool(token)
+    return jsonify({
+        "ok": True,
+        "has_sandbox_token": bool(token),
+        "message": "Sandbox token saved (orders target api-sandbox.upstox.com)." if token else "Sandbox token cleared.",
+        "state": dict(state),
+    })
+
+
+_OPT_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+@app.get("/api/options/contracts")
+def api_option_contracts():
+    sym = (request.args.get("symbol") or "").strip().upper()
+    if not sym:
+        return jsonify({"ok": False, "error": "symbol is required"}), 400
+    force = request.args.get("force") == "1"
+    now_m = time.monotonic()
+    if not force and sym in _OPT_CACHE:
+        ts_c, cached = _OPT_CACHE[sym]
+        if now_m - ts_c < 12.0:
+            return jsonify({**cached, "has_sandbox_token": bool(_sandbox_token()), "mode": state["mode"]})
+    with lock:
+        cur_prov = provider
+        ukey = keys.get(sym) or sym
+        spot = ltp.get(sym)
+        if spot is None and candles.get(sym):
+            spot = candles[sym][-1][4]
+    try:
+        data = cur_prov.option_chain_two_expiries(ukey, sym, spot_px=spot, window=5)
+        _OPT_CACHE[sym] = (now_m, data)
+        return jsonify({**data, "has_sandbox_token": bool(_sandbox_token()), "mode": state["mode"]})
+    except TokenRejectedError as e:
+        return jsonify({"ok": False, "error": str(e)}), 401
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
+@app.get("/api/sandbox/orders")
+def api_sandbox_orders():
+    orders = HE.list_sandbox_orders(limit=100)
+    live = request.args.get("live", "1") != "0"
+    active_tokens = [
+        o["instrument_token"] for o in orders
+        if o["status"] not in ("CANCELLED", "CLOSED", "REJECTED") and o.get("instrument_token")
+    ]
+    ltp_map: dict[str, float] = {}
+    if live and active_tokens:
+        with lock:
+            cur_prov = provider
+        try:
+            ltp_map = cur_prov.quotes_ltp(active_tokens)
+        except Exception:
+            ltp_map = {}
+
+    for o in orders:
+        cur_px = ltp_map.get(o["instrument_token"])
+        o["current_ltp"] = round(float(cur_px), 2) if cur_px is not None else None
+        if cur_px is not None and o["status"] not in ("CANCELLED", "CLOSED", "REJECTED") and o["order_price"]:
+            diff = (cur_px - o["order_price"]) if o["side"] == "BUY" else (o["order_price"] - cur_px)
+            o["pnl"] = round(diff * o["quantity"], 2)
+        else:
+            o["pnl"] = None
+
+    return jsonify({
+        "orders": orders,
+        "has_sandbox_token": bool(_sandbox_token()),
+        "mode": state["mode"],
+    })
+
+
+@app.get("/api/sandbox/positions/ltp")
+def api_sandbox_positions_ltp():
+    """Lightweight refresh: fetches live LTP ONLY for active placed option contracts."""
+    orders = HE.list_sandbox_orders(limit=100)
+    active = [
+        o for o in orders
+        if o["status"] not in ("CANCELLED", "CLOSED", "REJECTED") and o.get("instrument_token")
+    ]
+    if not active:
+        return jsonify({"positions": {}, "active_count": 0, "updated_at": datetime.now(IST).strftime("%H:%M:%S")})
+    tokens = list(dict.fromkeys(o["instrument_token"] for o in active))
+    with lock:
+        cur_prov = provider
+    ltp_map: dict[str, float] = {}
+    try:
+        ltp_map = cur_prov.quotes_ltp(tokens)
+    except TokenRejectedError as e:
+        return jsonify({"ok": False, "error": str(e)}), 401
+    except Exception:
+        ltp_map = {}
+
+    positions = {}
+    for o in active:
+        cur_px = ltp_map.get(o["instrument_token"])
+        if cur_px is None:
+            continue
+        cur_px_r = round(float(cur_px), 2)
+        pnl = None
+        if o["order_price"]:
+            diff = (cur_px - o["order_price"]) if o["side"] == "BUY" else (o["order_price"] - cur_px)
+            pnl = round(diff * o["quantity"], 2)
+        positions[o["order_id"]] = {"current_ltp": cur_px_r, "pnl": pnl}
+
+    return jsonify({
+        "positions": positions,
+        "active_count": len(active),
+        "updated_at": datetime.now(IST).strftime("%H:%M:%S"),
+    })
+
+
+@app.post("/api/sandbox/order")
+def api_sandbox_place_order():
+    if not _is_local_request():
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    body = request.get_json(silent=True) or {}
+    sym = (body.get("symbol") or "").strip().upper()
+    inst_tok = (body.get("instrument_token") or "").strip()
+    tsym = (body.get("trading_symbol") or inst_tok).strip()
+    expiry = (body.get("expiry") or "").strip()
+    strike = float(body.get("strike") or 0)
+    opt_type = (body.get("option_type") or "CE").strip().upper()
+    side = (body.get("side") or "BUY").strip().upper()
+    lots = max(1, int(body.get("lots") or 1))
+    lot_size = max(1, int(body.get("lot_size") or 1))
+    quantity = lots * lot_size
+    product = (body.get("product") or "I").strip().upper()
+    order_type = (body.get("order_type") or "MARKET").strip().upper()
+    limit_px = float(body.get("price") or 0)
+    ref_ltp = float(body.get("ltp") or 0)
+    tag = (body.get("tag") or "cb-opt").strip()
+
+    if not inst_tok or side not in ("BUY", "SELL") or opt_type not in ("CE", "PE"):
+        return jsonify({"ok": False, "error": "Select a valid option contract and side."}), 400
+    if order_type == "LIMIT" and limit_px <= 0:
+        return jsonify({"ok": False, "error": "Enter a valid positive limit price."}), 400
+
+    use_real_sandbox = (state["mode"] == "upstox" and not inst_tok.startswith("MOCK_"))
+    order_price = limit_px if (order_type == "LIMIT" and limit_px > 0) else ref_ltp
+
+    if use_real_sandbox:
+        sb_tok = _sandbox_token()
+        if not sb_tok:
+            return jsonify({"ok": False, "error": "Save your Upstox Sandbox Token in Setup -> Sandbox Options API first."}), 400
+        try:
+            res = UpstoxSandboxClient(sb_tok).place_order(
+                instrument_token=inst_tok,
+                side=side,
+                quantity=quantity,
+                product=product,
+                order_type=order_type,
+                price=limit_px,
+                tag=tag,
+            )
+        except Exception as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        saved = HE.record_sandbox_order({
+            "order_id": res.get("order_id") or f"SB-{int(time.time() * 1000)}",
+            "mode": "upstox_sandbox",
+            "underlying": sym,
+            "trading_symbol": tsym,
+            "instrument_token": inst_tok,
+            "expiry": expiry,
+            "strike": strike,
+            "option_type": opt_type,
+            "side": side,
+            "lots": lots,
+            "lot_size": lot_size,
+            "quantity": quantity,
+            "product": product,
+            "order_type": order_type,
+            "order_price": order_price,
+            "status": "PLACED",
+            "tag": tag,
+            "raw": res.get("raw") or {},
+        })
+        return jsonify({"ok": True, "order": saved})
+
+    # Mock / paper simulation mode
+    saved = HE.record_sandbox_order({
+        "order_id": f"MOCK-{int(time.time() * 1000)}",
+        "mode": "mock_sandbox",
+        "underlying": sym,
+        "trading_symbol": tsym,
+        "instrument_token": inst_tok,
+        "expiry": expiry,
+        "strike": strike,
+        "option_type": opt_type,
+        "side": side,
+        "lots": lots,
+        "lot_size": lot_size,
+        "quantity": quantity,
+        "product": product,
+        "order_type": order_type,
+        "order_price": order_price,
+        "status": "FILLED" if order_type == "MARKET" else "OPEN",
+        "tag": tag,
+        "raw": {"simulated": True},
+    })
+    return jsonify({"ok": True, "order": saved})
+
+
+@app.post("/api/sandbox/order/cancel")
+def api_sandbox_cancel():
+    if not _is_local_request():
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    body = request.get_json(silent=True) or {}
+    oid = (body.get("order_id") or "").strip()
+    if not oid:
+        return jsonify({"ok": False, "error": "order_id is required"}), 400
+    existing = HE.get_sandbox_order(oid)
+    if not existing:
+        return jsonify({"ok": False, "error": "Order not found"}), 404
+    if existing["mode"] == "upstox_sandbox":
+        sb_tok = _sandbox_token()
+        if not sb_tok:
+            return jsonify({"ok": False, "error": "Sandbox token required to cancel Upstox sandbox order."}), 400
+        try:
+            UpstoxSandboxClient(sb_tok).cancel_order(existing["order_id"])
+        except Exception as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+    updated = HE.update_sandbox_order_status(oid, "CANCELLED")
+    return jsonify({"ok": True, "order": updated})
+
+
+@app.post("/api/sandbox/order/squareoff")
+def api_sandbox_squareoff():
+    if not _is_local_request():
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    body = request.get_json(silent=True) or {}
+    oid = (body.get("order_id") or "").strip()
+    if not oid:
+        return jsonify({"ok": False, "error": "order_id is required"}), 400
+    existing = HE.get_sandbox_order(oid)
+    if not existing:
+        return jsonify({"ok": False, "error": "Order not found"}), 404
+    exit_side = "SELL" if existing["side"] == "BUY" else "BUY"
+    with lock:
+        cur_prov = provider
+    try:
+        ltp_map = cur_prov.quotes_ltp([existing["instrument_token"]])
+    except Exception:
+        ltp_map = {}
+    exit_px = ltp_map.get(existing["instrument_token"]) or existing["order_price"]
+
+    if existing["mode"] == "upstox_sandbox" and not existing["instrument_token"].startswith("MOCK_"):
+        sb_tok = _sandbox_token()
+        if not sb_tok:
+            return jsonify({"ok": False, "error": "Sandbox token required."}), 400
+        try:
+            res = UpstoxSandboxClient(sb_tok).place_order(
+                instrument_token=existing["instrument_token"],
+                side=exit_side,
+                quantity=existing["quantity"],
+                product=existing["product"],
+                order_type="MARKET",
+                price=0.0,
+                tag="sqoff",
+            )
+            exit_id = res.get("order_id") or f"SBX-{int(time.time() * 1000)}"
+            raw = res.get("raw") or {}
+        except Exception as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+    else:
+        exit_id = f"MOCK-SQ-{int(time.time() * 1000)}"
+        raw = {"simulated_squareoff": oid}
+
+    HE.update_sandbox_order_status(oid, "CLOSED")
+    exit_order = HE.record_sandbox_order({
+        "order_id": exit_id,
+        "mode": existing["mode"],
+        "underlying": existing["underlying"],
+        "trading_symbol": existing["trading_symbol"],
+        "instrument_token": existing["instrument_token"],
+        "expiry": existing["expiry"],
+        "strike": existing["strike"],
+        "option_type": existing["option_type"],
+        "side": exit_side,
+        "lots": existing["lots"],
+        "lot_size": existing["lot_size"],
+        "quantity": existing["quantity"],
+        "product": existing["product"],
+        "order_type": "MARKET",
+        "order_price": exit_px,
+        "status": "CLOSED",
+        "tag": "sqoff",
+        "raw": raw,
+    })
+    return jsonify({"ok": True, "exit_order": exit_order})
+
+
+@app.get("/api/watchlist")
+def api_watchlist():
+    if request.args.get("live", "1") == "1":
+        sync_ltp()
+    prefs = get_prefs()
+    cb_start, cb_end = _cb_window_from_prefs(prefs)
+    rows = []
+    with lock:
+        cur_syms = list(symbols)
+        for s in cur_syms:
+            bars = candles.get(s) or []
+            p_hl = prev_hl.get(s)
+            live_px = ltp.get(s)
+            rows.append(compute_symbol_metrics(s, bars, p_hl, live_px, cb_start, cb_end))
+    auto_list = [r for r in rows if r["auto_matched"]]
+    auto_list.sort(key=lambda r: (r["cb_ts"] or 0, abs(r.get("post15_pct") or r.get("post10_pct") or 0)), reverse=True)
+    top10_bull, top10_bear = HE.rank_gradual_leaders(rows, limit=10)
+    return jsonify({
+        "rows": rows,
+        "auto_count": len(auto_list),
+        "top5_bull": top10_bull[:5],
+        "top5_bear": top10_bear[:5],
+        "top10_bull": top10_bull,
+        "top10_bear": top10_bear,
+        "state": dict(state),
+        "prefs": prefs,
+        "now": datetime.now(IST).isoformat(timespec="seconds"),
+    })
+
+
+@app.get("/api/candles/<symbol>")
+def api_candles(symbol):
+    sym = symbol.upper()
+    prefs = get_prefs()
+    prev_arg = request.args.get("prev")
+    include_prev = (prev_arg == "1") if prev_arg in ("0", "1") else bool(prefs.get("chart_prev_session", True))
+    with lock:
+        bars = [list(x) for x in (candles.get(sym) or [])]
+        p_hl = prev_hl.get(sym)
+        live_px = ltp.get(sym)
+        cur_prov = provider
+        cur_key = keys.get(sym)
+    meta = compute_symbol_metrics(sym, bars, p_hl, live_px)
+    session_start_ts = bars[0][0] if bars else None
+    out_bars = bars
+    if include_prev and bars:
+        cur_day = str(datetime.fromtimestamp(bars[-1][0], IST).date())
+        prev_bars = HE.get_previous_session_bars(sym, cur_day, provider=cur_prov, inst_key=cur_key, prev_hl=p_hl)
+        if prev_bars:
+            seen = {b[0] for b in bars}
+            out_bars = [b for b in prev_bars if b[0] not in seen] + bars
+    return jsonify({
+        "symbol": sym,
+        "candles": out_bars,
+        "meta": meta,
+        "session_start_ts": session_start_ts,
+        "include_prev": include_prev,
+    })
+
+
+@app.post("/api/refresh")
+def api_refresh():
+    threading.Thread(target=full_sync, daemon=True).start()
+    return jsonify({"ok": True, "state": dict(state)})
+
+
+# ---------- History, EOD Analysis & Replay Endpoints ----------
+@app.get("/history")
+def history_page():
+    return send_from_directory(app.static_folder, "history.html")
+
+
+@app.get("/api/history/dates")
+def api_history_dates():
+    _persist_today_to_history()
+    dates = HE.list_dates()
+    if not dates and state["mode"] == "mock":
+        with lock:
+            cur_syms = list(symbols)
+        dates = HE.seed_mock_history(cur_syms, num_days=7)
+    return jsonify({"dates": dates, "today": str(datetime.now(IST).date()), "mode": state["mode"], "prefs": get_prefs()})
+
+
+@app.get("/api/history/eod")
+def api_history_eod():
+    day = request.args.get("date", "").strip()
+    if not day:
+        dates = HE.list_dates()
+        day = dates[0] if dates else ""
+    if not day:
+        return jsonify({"error": "No historical dates saved yet. Click Sync Past Days."}), 404
+    cb_start, cb_end = _cb_window_from_prefs()
+    data = HE.get_eod_day(day, cb_start=cb_start, cb_end=cb_end)
+    if not data:
+        return jsonify({"error": f"No data for {day}"}), 404
+    return jsonify(data)
+
+
+@app.get("/api/history/replay")
+def api_history_replay():
+    day = (request.args.get("date") or request.args.get("day") or "").strip()
+    minute = int(request.args.get("m") or request.args.get("minute") or "45")
+    if not day:
+        dates = HE.list_dates()
+        day = dates[0] if dates else ""
+    if not day:
+        return jsonify({"error": "No historical dates saved yet."}), 404
+    cb_start, cb_end = _cb_window_from_prefs()
+    return jsonify(HE.replay_frame(day, minute, cb_start=cb_start, cb_end=cb_end))
+
+
+@app.get("/api/history/candles")
+def api_history_candles():
+    day = (request.args.get("date") or request.args.get("day") or "").strip()
+    sym = (request.args.get("sym") or request.args.get("symbol") or "").strip().upper()
+    m_arg = request.args.get("m")
+    if m_arg is None or m_arg == "":
+        m_arg = request.args.get("minute") if request.args.get("minute") not in (None, "") else request.args.get("cutoff")
+    cutoff = int(m_arg) if (m_arg is not None and m_arg != "") else None
+    if not day or not sym:
+        return jsonify({"error": "date and sym are required"}), 400
+    prefs = get_prefs()
+    prev_arg = request.args.get("prev")
+    include_prev = (prev_arg == "1") if prev_arg in ("0", "1") else bool(prefs.get("chart_prev_session", True))
+    cb_start, cb_end = _cb_window_from_prefs(prefs)
+    return jsonify(
+        HE.get_stock_history_candles(
+            day, sym, cutoff_min=cutoff, cb_start=cb_start, cb_end=cb_end, include_prev=include_prev
+        )
+    )
+
+
+@app.post("/api/history/sync")
+def api_history_sync():
+    if not _is_local_request():
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    body = request.get_json(silent=True) or {}
+    days = int(body.get("days", 10))
+    source = body.get("source", "auto")
+    with lock:
+        cur_syms = list(symbols)
+        cur_prov = provider
+        cur_keys = dict(keys)
+    res = HE.sync_history(cur_syms, cur_prov, cur_keys, days=days, source=source)
+    if body.get("force"):
+        for d in res.get("days", []):
+            HE.compute_day_once(d, force=True)
+    return jsonify(res)
+
+
+init_provider()
+
+if __name__ == "__main__":
+    print(f"Live Dashboard ({state['mode']}, {len(symbols)} F&O symbols) -> http://127.0.0.1:{PORT}", flush=True)
+    threading.Thread(target=background_loop, daemon=True).start()
+    app.run(host="127.0.0.1", port=PORT, threaded=True)
