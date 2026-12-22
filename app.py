@@ -135,7 +135,12 @@ def init_provider():
     sb_tok = _sandbox_token()
     fno = load_fno_symbols()
     new_provider = UpstoxProvider(token, RATE_PER_SEC) if mode == "upstox" else MockProvider()
-    mapped, missing = new_provider.load_instruments(fno)
+    init_err = None
+    try:
+        mapped, missing = new_provider.load_instruments(fno)
+    except Exception as e:
+        mapped, missing = ({s: s for s in fno} if mode == "mock" else {}), []
+        init_err = f"Instrument load error: {e}"
     loaded_syms = [s for s in fno if s in mapped]
     cached_pd = _load_prev_cache() if mode == "upstox" else {}
     with lock:
@@ -154,7 +159,7 @@ def init_provider():
             pd_total=len(loaded_syms),
             pd_loaded=0,
             pd_error=None,
-            last_error=None,
+            last_error=init_err,
             token_error=None,
             last_candle_sync=None,
             last_ltp_sync=None,

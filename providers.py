@@ -5,6 +5,7 @@ import io
 import json
 import os
 import random
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -16,8 +17,29 @@ import requests
 
 IST = ZoneInfo("Asia/Kolkata")
 ROOT = Path(__file__).resolve().parent
-DATA = Path(os.environ.get("DATA_DIR") or (ROOT / "data")).expanduser().resolve()
-DATA.mkdir(parents=True, exist_ok=True)
+
+
+def _resolve_data_dir() -> Path:
+    """Use DATA_DIR if configured, else ./data when writable, falling back to /tmp for read-only serverless hosts."""
+    env_dir = (os.environ.get("DATA_DIR") or "").strip()
+    if env_dir:
+        p = Path(env_dir).expanduser().resolve()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    local_p = ROOT / "data"
+    try:
+        local_p.mkdir(parents=True, exist_ok=True)
+        probe = local_p / ".write_probe"
+        probe.touch(exist_ok=True)
+        probe.unlink(missing_ok=True)
+        return local_p
+    except OSError:
+        tmp_p = Path(tempfile.gettempdir()) / "live_dashboard_data"
+        tmp_p.mkdir(parents=True, exist_ok=True)
+        return tmp_p
+
+
+DATA = _resolve_data_dir()
 SETTINGS_PATH = DATA / "settings.json"
 INSTRUMENTS_PATH = DATA / "instruments_nse.json"
 FNO_CACHE_PATH = DATA / "fno_symbols.json"
