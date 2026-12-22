@@ -16,8 +16,8 @@ import requests
 
 IST = ZoneInfo("Asia/Kolkata")
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "data"
-DATA.mkdir(exist_ok=True)
+DATA = Path(os.environ.get("DATA_DIR") or (ROOT / "data")).expanduser().resolve()
+DATA.mkdir(parents=True, exist_ok=True)
 SETTINGS_PATH = DATA / "settings.json"
 INSTRUMENTS_PATH = DATA / "instruments_nse.json"
 FNO_CACHE_PATH = DATA / "fno_symbols.json"

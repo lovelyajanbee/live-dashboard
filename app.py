@@ -1,13 +1,15 @@
 """Live F&O Stock Dashboard: Upstox live data, after-10:00 AM Auto Watchlist, CB/PD/15m chart overlays."""
+import hmac
 import json
 import os
+import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, redirect, request, send_from_directory, session
 
 import history_engine as HE
 from providers import (
@@ -45,6 +47,7 @@ def load_env():
 
 load_env()
 PORT = int(os.environ.get("PORT", "8820"))
+HOST = os.environ.get("HOST", "127.0.0.1").strip() or "127.0.0.1"
 RATE_PER_SEC = float(os.environ.get("RATE_PER_SEC", "8"))
 
 lock = threading.Lock()
@@ -372,13 +375,123 @@ def compute_symbol_metrics(sym: str, bars: list[list], p_hl: dict | None, live_p
     }
 
 
-# ---------- Flask App ----------
+# ---------- Flask App & Auth (Localhost-safe + Cloud Password Gate) ----------
+def _app_secret_key() -> str:
+    env_sec = (os.environ.get("SECRET_KEY") or "").strip()
+    if env_sec:
+        return env_sec
+    sec_file = DATA / ".flask_secret"
+    try:
+        if sec_file.exists():
+            val = sec_file.read_text().strip()
+            if val:
+                return val
+        val = secrets.token_hex(32)
+        fd = os.open(sec_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(val)
+        return val
+    except Exception:
+        return secrets.token_hex(32)
+
+
 app = Flask(__name__, static_folder=str(HERE / "static"), static_url_path="")
+app.secret_key = _app_secret_key()
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+
+def _dashboard_password() -> str:
+    return (os.environ.get("DASHBOARD_PASSWORD") or "").strip()
 
 
 def _is_local_request() -> bool:
     host = (request.host or "").split(":")[0]
     return host in ("127.0.0.1", "localhost")
+
+
+def _is_authed() -> bool:
+    pwd = _dashboard_password()
+    if not pwd:
+        return _is_local_request()
+    if session.get("authed") is True:
+        return True
+    auth = (request.headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        tok = auth[7:].strip()
+        return bool(tok and hmac.compare_digest(tok, pwd))
+    return False
+
+
+def _can_write() -> bool:
+    if _dashboard_password():
+        return _is_authed()
+    return _is_local_request()
+
+
+@app.before_request
+def _require_cloud_auth():
+    if request.path in ("/healthz", "/login", "/logout"):
+        return None
+    if not _dashboard_password():
+        return None
+    if _is_authed():
+        return None
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "error": "Authentication required"}), 401
+    return redirect("/login")
+
+
+_LOGIN_HTML = """<!doctype html>
+<html lang="en" class="dark">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live Dashboard · Sign In</title>
+<style>
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#000; color:#e9edf5; font:14px/1.45 system-ui,-apple-system,sans-serif; }
+  .card { width:min(380px,92vw); background:#0a0c11; border:1px solid rgba(255,255,255,0.12); border-radius:14px; padding:24px; }
+  h1 { margin:0 0 6px; font-size:20px; }
+  p { margin:0 0 16px; color:#7e8799; font-size:12.5px; }
+  input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid rgba(255,255,255,0.15); background:#11141c; color:#fff; font-size:14px; margin-bottom:12px; }
+  button { width:100%; padding:10px; border-radius:8px; border:none; background:#4d7cff; color:#fff; font-weight:700; font-size:14px; cursor:pointer; }
+  .err { color:#ff4d6d; font-size:12.5px; margin-bottom:10px; }
+</style>
+</head>
+<body>
+  <form class="card" method="post" action="/login">
+    <h1>LIVE DASHBOARD</h1>
+    <p>Enter dashboard password to access Upstox live &amp; sandbox terminal.</p>
+    __ERR__
+    <input type="password" name="password" placeholder="Dashboard password…" autofocus required>
+    <button type="submit">Sign In</button>
+  </form>
+</body>
+</html>"""
+
+
+@app.get("/healthz")
+def healthz():
+    return jsonify({"ok": True, "mode": state["mode"], "symbols": len(symbols)})
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login_page():
+    if not _dashboard_password():
+        return redirect("/")
+    err_html = ""
+    if request.method == "POST":
+        pw = (request.form.get("password") or "").strip()
+        if pw and hmac.compare_digest(pw, _dashboard_password()):
+            session["authed"] = True
+            return redirect("/")
+        err_html = '<div class="err">Incorrect password.</div>'
+    return _LOGIN_HTML.replace("__ERR__", err_html)
+
+
+@app.route("/logout", methods=["GET", "POST"])
+def logout_page():
+    session.clear()
+    return redirect("/login" if _dashboard_password() else "/")
 
 
 @app.get("/")
@@ -474,16 +587,16 @@ def api_get_prefs():
 
 @app.post("/api/prefs")
 def api_save_prefs():
-    if not _is_local_request():
-        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     body = request.get_json(silent=True) or {}
     return jsonify({"ok": True, "prefs": update_prefs(body)})
 
 
 @app.post("/api/auto/clear")
 def api_auto_clear():
-    if not _is_local_request():
-        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     body = request.get_json(silent=True) or {}
     today = str(datetime.now(IST).date())
     prefs = get_prefs()
@@ -503,16 +616,16 @@ def api_auto_clear():
 
 @app.post("/api/auto/restore")
 def api_auto_restore():
-    if not _is_local_request():
-        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     saved = update_prefs({"cleared_auto": {"date": "", "items": {}}})
     return jsonify({"ok": True, "prefs": saved})
 
 
 @app.post("/api/settings/upstox")
 def api_save_upstox():
-    if not _is_local_request():
-        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     body = request.get_json(silent=True) or {}
     token = (body.get("token") or "").strip()
     ok, msg = validate_upstox_token(token)
@@ -526,8 +639,8 @@ def api_save_upstox():
 
 @app.post("/api/settings/mode")
 def api_set_mode():
-    if not _is_local_request():
-        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     body = request.get_json(silent=True) or {}
     mode = body.get("mode")
     if mode not in ("upstox", "mock"):
@@ -544,8 +657,8 @@ def api_set_mode():
 
 @app.post("/api/settings/forget")
 def api_forget_upstox():
-    if not _is_local_request():
-        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     save_settings({"upstox_token": "", "mode": "mock"})
     init_provider()
     wake_event.set()
@@ -554,8 +667,8 @@ def api_forget_upstox():
 
 @app.post("/api/settings/sandbox")
 def api_save_sandbox():
-    if not _is_local_request():
-        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     body = request.get_json(silent=True) or {}
     if body.get("forget"):
         token = ""
@@ -734,8 +847,8 @@ def api_sandbox_positions_ltp():
 
 @app.post("/api/sandbox/order")
 def api_sandbox_place_order():
-    if not _is_local_request():
-        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     body = request.get_json(silent=True) or {}
     sym = (body.get("symbol") or "").strip().upper()
     inst_tok = (body.get("instrument_token") or "").strip()
@@ -854,8 +967,8 @@ def api_sandbox_place_order():
 
 @app.post("/api/sandbox/order/cancel")
 def api_sandbox_cancel():
-    if not _is_local_request():
-        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     body = request.get_json(silent=True) or {}
     oid = (body.get("order_id") or "").strip()
     if not oid:
@@ -877,8 +990,8 @@ def api_sandbox_cancel():
 
 @app.post("/api/sandbox/order/squareoff")
 def api_sandbox_squareoff():
-    if not _is_local_request():
-        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     body = request.get_json(silent=True) or {}
     oid = (body.get("order_id") or "").strip()
     if not oid:
@@ -1079,8 +1192,8 @@ def api_history_candles():
 
 @app.post("/api/history/sync")
 def api_history_sync():
-    if not _is_local_request():
-        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     body = request.get_json(silent=True) or {}
     days = int(body.get("days", 10))
     source = body.get("source", "auto")
@@ -1095,9 +1208,24 @@ def api_history_sync():
     return jsonify(res)
 
 
+_bg_lock = threading.Lock()
+_bg_started = False
+
+
+def start_background_sync():
+    global _bg_started
+    if os.environ.get("LD_DISABLE_BG") == "1":
+        return
+    with _bg_lock:
+        if _bg_started:
+            return
+        _bg_started = True
+        threading.Thread(target=background_loop, daemon=True).start()
+
+
 init_provider()
+start_background_sync()
 
 if __name__ == "__main__":
-    print(f"Live Dashboard ({state['mode']}, {len(symbols)} F&O symbols) -> http://127.0.0.1:{PORT}", flush=True)
-    threading.Thread(target=background_loop, daemon=True).start()
-    app.run(host="127.0.0.1", port=PORT, threaded=True)
+    print(f"Live Dashboard ({state['mode']}, {len(symbols)} F&O symbols) -> http://{HOST}:{PORT}", flush=True)
+    app.run(host=HOST, port=PORT, threaded=True)

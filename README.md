@@ -29,9 +29,24 @@ Opens at **http://127.0.0.1:8820**.
 - **Right Analysis Section (Placeholder):**
   - Reserved layout for the upcoming History / EOD + LLM Bull/Bear prediction & Top 3 Bullish/Bearish gradual-trend recommendations.
 
+## Deploying Online (pella.app / Gunicorn)
+
+1. Push the repository to GitHub (private `data/` and `.env` remain excluded via `.gitignore`).
+2. Set environment variables in Pella:
+   - `DASHBOARD_PASSWORD=<strong-password>` *(protects the UI and unlocks remote Setup / Orders / Sync)*
+   - `UPSTOX_ACCESS_TOKEN=<market-data-token>` *(optional; or set inside UI after login)*
+   - `UPSTOX_SANDBOX_TOKEN=<sandbox-token>` *(optional; or set inside UI after login)*
+   - `DATA_DIR=/path/to/persistent/data` *(recommended if Pella attaches persistent disk so `history.db` & `sandbox_orders` survive restarts)*
+3. Set the start command (also defined in `Procfile`):
+   ```bash
+   gunicorn --workers 1 --threads 8 --timeout 120 --bind 0.0.0.0:$PORT app:app
+   ```
+   *(Use `--workers 1` so in-memory live candles/LTP/option cache stay unified; health check endpoint is `GET /healthz`.)*
+
 ## Requirements
 
 - Python `3.10+`
 - `Flask==3.1.3`
 - `requests==2.34.2`
 - `tzdata>=2024.1`
+- `gunicorn>=22.0.0`

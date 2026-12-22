@@ -1164,7 +1164,7 @@ function applyPrefsToUI() {
 
 // ---------- Sandbox Stock Options (Next 2 Expiries) & Watch History ----------
 let optData = null;
-let optExpFilter = "all";
+let optExpFilter = "";
 let sbSelectedContract = null;
 let sbSide = "BUY";
 
@@ -1187,6 +1187,9 @@ function applyDockUI() {
   const wasHidden = $("orderDockBody").hidden;
   const open = prefs.order_dock_open !== false;
   $("orderDockBody").hidden = !open;
+  if ($("sandboxOrderForm")) $("sandboxOrderForm").hidden = !open;
+  if ($("odExpiryBtns")) $("odExpiryBtns").hidden = !open;
+  document.body.classList.toggle("order-dock-collapsed", !open);
   $("toggleDockBtn").textContent = open ? "▾ Hide" : "▴ Options & Orders";
   if ($("posRefreshSel")) $("posRefreshSel").value = String(prefs.pos_refresh_sec ?? 3);
   if (typeof setupPosRefreshTimer === "function") setupPosRefreshTimer();
@@ -1226,16 +1229,15 @@ function renderOptionChain() {
   $("odSpotBadge").textContent = optData.spot != null ? `Spot ₹${f2(optData.spot)}` : "Spot –";
   syncSandboxBadge(optData);
 
-  const expiries = optData.expiries || [];
-  if (optExpFilter !== "all" && !expiries.includes(optExpFilter)) optExpFilter = "all";
-  const expBtns = [`<button class="btn-xs ${optExpFilter === "all" ? "primary" : ""}" data-exp="all" type="button">Both Expiries</button>`]
-    .concat(expiries.map(ex => `<button class="btn-xs ${optExpFilter === ex ? "primary" : ""}" data-exp="${esc(ex)}" type="button">${esc(ex)}</button>`));
+  const expiries = (optData.expiries || []).slice(0, 2);
+  if (!expiries.includes(optExpFilter)) optExpFilter = expiries[0] || "";
+  const expBtns = expiries.map(ex => `<button class="btn-xs ${optExpFilter === ex ? "primary" : ""}" data-exp="${esc(ex)}" type="button">${esc(ex)}</button>`);
   $("odExpiryBtns").innerHTML = expBtns.join("");
   $("odExpiryBtns").querySelectorAll("[data-exp]").forEach(b => {
     b.onclick = () => { optExpFilter = b.dataset.exp; renderOptionChain(); };
   });
 
-  const rowsOpt = (optData.rows || []).filter(r => optExpFilter === "all" || r.expiry === optExpFilter);
+  const rowsOpt = (optData.rows || []).filter(r => !optExpFilter || r.expiry === optExpFilter);
   if (!rowsOpt.length) {
     body.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;padding:18px">No stock option contracts available for this symbol.</td></tr>';
     return;
@@ -1289,7 +1291,7 @@ async function loadOptionContracts(sym, force = false) {
     optData = res;
     if (sbSelectedContract && sbSelectedContract.symbol !== res.symbol) {
       sbSelectedContract = null;
-      $("otSelectedTxt").textContent = "Click a CE or PE contract above";
+      $("otSelectedTxt").textContent = "Pick CE / PE below";
     } else if (sbSelectedContract) {
       const matchRow = (res.rows || []).find(r => r.expiry === sbSelectedContract.expiry && r.strike === sbSelectedContract.strike);
       const fresh = sbSelectedContract.option_type === "CE" ? matchRow?.ce : matchRow?.pe;
@@ -1445,17 +1447,6 @@ async function loadSandboxOrders(withLive = true) {
   }
 }
 
-$("refreshOptBtn").onclick = async () => {
-  if (prefs.order_dock_open === false) {
-    pushInfoToast("Options dock is hidden — click '▴ Options & Orders' to load option chain.");
-    return;
-  }
-  if (!selectedSym) return;
-  const b = $("refreshOptBtn");
-  b.disabled = true;
-  await loadOptionContracts(selectedSym, true);
-  b.disabled = false;
-};
 $("refreshOrdBtn").onclick = async () => {
   const b = $("refreshOrdBtn");
   b.disabled = true;

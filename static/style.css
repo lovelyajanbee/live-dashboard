@@ -126,6 +126,11 @@ html.dark .topbar { background: rgba(7, 9, 13, 0.82); }
 .toggle-chip input { margin: 0; accent-color: var(--blue); }
 
 /* Flexible 3-Column Workspace */
+body.live-page {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
 .workspace {
   display: grid;
   grid-template-columns: clamp(425px, 34vw, 520px) minmax(0, 1fr) clamp(255px, 19vw, 310px);
@@ -137,6 +142,15 @@ html.dark .topbar { background: rgba(7, 9, 13, 0.82); }
 body.live-replay-on .workspace {
   height: clamp(460px, 61vh, 660px);
   min-height: 440px;
+}
+body.live-page.order-dock-collapsed {
+  height: 100vh;
+  overflow: hidden;
+}
+body.live-page.order-dock-collapsed .workspace {
+  flex: 1 1 0;
+  height: 0;
+  min-height: 420px;
 }
 .workspace.wl-collapsed { grid-template-columns: 44px minmax(0, 1fr) clamp(250px, 19vw, 300px); }
 
@@ -543,11 +557,16 @@ html:not(.dark) .legend { background: rgba(255, 255, 255, 0.85); color: #141a26;
 .mobile-only { display: none; }
 
 @media (max-width: 1240px) {
+  body.live-page.order-dock-collapsed {
+    height: auto;
+    overflow: auto;
+  }
+  body.live-page.order-dock-collapsed .workspace,
   .workspace {
     grid-template-columns: clamp(390px, 37vw, 470px) minmax(0, 1fr);
     grid-template-rows: minmax(520px, 1fr) auto;
     height: auto;
-    min-height: calc(100vh - 52px);
+    min-height: calc(100vh - 106px);
   }
   .workspace.wl-collapsed { grid-template-columns: 44px minmax(0, 1fr); }
   .analysis-panel { grid-column: 1 / -1; }
@@ -800,7 +819,7 @@ html:not(.dark) .legend { background: rgba(255, 255, 255, 0.85); color: #141a26;
   min-width: 0;
 }
 .opt-chain-wrap {
-  max-height: 195px;
+  max-height: 225px;
   overflow-y: auto;
   overflow-x: hidden;
   border: 1px solid var(--line);
@@ -850,63 +869,52 @@ html:not(.dark) .legend { background: rgba(255, 255, 255, 0.85); color: #141a26;
 .opt-pick.ce.selected { background: var(--up-bg); border-color: var(--up); color: var(--up); }
 .opt-pick.pe.selected { background: var(--down-bg); border-color: var(--down); color: var(--down); }
 
-.order-ticket {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 8px 10px;
-  background: var(--panel-2);
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-.ot-top {
+.order-ticket-inline {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
 }
-.ot-contract {
-  font: 700 12px "JetBrains Mono", monospace;
-  color: var(--blue);
-}
-.ot-fields {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.ot-field {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.ot-field label {
-  font: 600 9.5px "Inter", sans-serif;
-  color: var(--muted);
-  text-transform: uppercase;
-}
-.ot-field input, .ot-field select {
-  padding: 5px 7px;
+.order-ticket-inline input, .order-ticket-inline select {
+  padding: 3px 6px;
   border-radius: 6px;
   border: 1px solid var(--line);
   background: var(--panel);
   color: var(--ink);
-  font: 600 11.5px "JetBrains Mono", monospace;
+  font: 600 11px "JetBrains Mono", monospace;
 }
-.side-toggle { display: inline-flex; gap: 4px; }
+.ot-inline-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font: 600 10.5px "Inter", sans-serif;
+  color: var(--muted);
+}
+.ot-contract {
+  font: 700 11.5px "JetBrains Mono", monospace;
+  color: var(--blue);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.side-toggle { display: inline-flex; gap: 3px; }
 .btn-side {
-  padding: 5px 12px;
-  border-radius: 7px;
+  padding: 3px 9px;
+  border-radius: 6px;
   border: 1px solid var(--line);
   background: var(--panel);
   color: var(--muted);
-  font: 700 11px "Inter", sans-serif;
+  font: 700 10.5px "Inter", sans-serif;
   cursor: pointer;
 }
 .btn-side.buy.active { background: var(--up); border-color: var(--up); color: #05160e; }
 .btn-side.sell.active { background: var(--down); border-color: var(--down); color: #fff; }
-.ot-msg { font: 600 11px "JetBrains Mono", monospace; min-height: 15px; }
+.ot-msg { font: 600 10.5px "JetBrains Mono", monospace; }
 .ot-msg.ok { color: var(--up); }
 .ot-msg.err { color: var(--down); }
 
