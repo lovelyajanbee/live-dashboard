@@ -1237,7 +1237,7 @@ async function triggerBackendManualSync(btnEl, defaultLbl, silentAuto = false) {
       const resp = await fetch("/api/refresh", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ offset, limit: 20 }),
+        body: JSON.stringify({ offset, limit: 15 }),
       });
       const r = await resp.json().catch(() => null);
       if (!resp.ok || (r && r.ok === false)) {

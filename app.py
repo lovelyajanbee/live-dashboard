@@ -388,6 +388,7 @@ def _run_sync_batch(offset: int = 0, limit: int = 20) -> dict:
                     _save_prev_cache(dict(prev_hl))
             sync_ltp()
             _persist_today_to_history()
+        state["syncing"] = False
         return {
             "ok": True,
             "serverless": True,
@@ -1306,13 +1307,13 @@ def api_candles(symbol):
 
 @app.post("/api/refresh")
 def api_refresh():
-    if not _can_write():
-        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
+    if _dashboard_password() and not _is_authed():
+        return jsonify({"ok": False, "error": "Authentication required"}), 401
     body = request.get_json(silent=True) or {}
     run_sync = IS_SERVERLESS or request.args.get("sync") == "1" or body.get("sync")
     if run_sync:
         offset = int(request.args.get("offset") or body.get("offset") or 0)
-        limit = int(request.args.get("limit") or body.get("limit") or 20)
+        limit = int(request.args.get("limit") or body.get("limit") or 15)
         return jsonify(_run_sync_batch(offset=offset, limit=limit))
     threading.Thread(target=full_sync, daemon=True).start()
     return jsonify({"ok": True, "state": _state_for_request()})
