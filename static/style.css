@@ -1106,14 +1106,13 @@ html.dark .mobile-nav { background: rgba(9, 13, 20, 0.94); }
   .fgroup-right { margin-left: 0; }
   .fchip { padding: 4px 9px; font-size: 11px; }
 
-  /* Clean 6-Column Mobile Watchlist Table */
+  /* Clean 5-Column Mobile Watchlist Table (PD/15m hidden on mobile; Score shown) */
   #wlTable { font-size: 11.5px; }
-  #wlTable col.col-sym { width: 29%; }
-  #wlTable col.col-ltp { width: 18%; }
+  #wlTable col.col-sym { width: 31%; }
+  #wlTable col.col-ltp { width: 19%; }
   #wlTable col.col-chg { width: 17%; }
-  #wlTable col.col-cb  { width: 17%; }
-  #wlTable col.col-pd  { width: 9%; }
-  #wlTable col.col-f15 { width: 10%; }
+  #wlTable col.col-scr { width: 13%; }
+  #wlTable col.col-cb  { width: 20%; }
   #wlTable th { padding: 8px 3px; font-size: 9.5px; }
   #wlTable td { padding: 10px 3px; }
   .star-btn { font-size: 15px; padding: 2px 3px 2px 0; }

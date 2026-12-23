@@ -362,9 +362,9 @@ def _persist_today_to_history():
             snap_c = {s: [list(b) for b in bars] for s, bars in candles.items() if bars}
             snap_p = {s: dict(v) for s, v in prev_hl.items() if v}
         if snap_c:
-            HE.persist_session_snapshot(snap_c, snap_p)
-            latest_day = max(str(datetime.fromtimestamp(bars[-1][0], IST).date()) for bars in snap_c.values())
-            HE.compute_day_once(latest_day, force=True, cb_start=cb_start, cb_end=cb_end)
+            latest_day = HE.persist_session_snapshot(snap_c, snap_p, recompute=False)
+            if latest_day:
+                HE.compute_day_once(latest_day, force=True, cb_start=cb_start, cb_end=cb_end)
     except Exception as e:
         print(f"history snapshot error: {e}", flush=True)
 
@@ -445,6 +445,7 @@ def compute_symbol_metrics(sym: str, bars: list[list], p_hl: dict | None, live_p
             "pd_time": None, "first_time": None,
             "pd_at_cb": None, "first_at_cb": None,
             "aligned_at_cb": False, "aligned_live": False, "logic_status": "missed",
+            "last_bar_ts": None, "cb_in_last_candle": False,
             "chg_pct": None, "open_pct": None, "post10_pct": None,
             "post15_pct": None, "gradual_score": 0.0,
             "candles": 0,
@@ -453,6 +454,11 @@ def compute_symbol_metrics(sym: str, bars: list[list], p_hl: dict | None, live_p
     cb_side = res["cb"]
     pd_break = res["pd_break"]
     first_break = res["first_break"]
+    now_ts = time.time()
+    closed_bars = [b for b in bars if now_ts >= b[0] + CANDLE_SECS]
+    last_closed_ts = closed_bars[-1][0] if closed_bars else (bars[-1][0] if bars else None)
+    cb_ts = res.get("cb_ts")
+    cb_in_last_candle = bool(cb_ts is not None and last_closed_ts is not None and cb_ts == last_closed_ts)
 
     return {
         **res,
@@ -460,6 +466,8 @@ def compute_symbol_metrics(sym: str, bars: list[list], p_hl: dict | None, live_p
         "both_up": pd_break == "up" and first_break == "up",
         "both_down": pd_break == "down" and first_break == "down",
         "aligned_live": bool(cb_side and pd_break == cb_side and first_break == cb_side),
+        "last_bar_ts": last_closed_ts,
+        "cb_in_last_candle": cb_in_last_candle,
         "candles": res["bars"],
     }
 
@@ -625,10 +633,10 @@ DEFAULT_PREFS = {
     "theme": "light",
     "auto_refresh": True,
     "alerts": {
-        "enabled": True,
-        "sound": True,
+        "enabled": False,
+        "sound": False,
         "desktop": False,
-        "condition": "cb",
+        "condition": "aligned_last",
     },
     "layers": {"cb": True, "pd": True, "f15": True, "vwap": True, "ema": False, "vol": True},
     "active_list": "all",
@@ -1232,13 +1240,21 @@ def history_page():
 
 @app.get("/api/history/dates")
 def api_history_dates():
-    _persist_today_to_history()
     dates = HE.list_dates()
+    if not dates or request.args.get("refresh") == "1":
+        _persist_today_to_history()
+        dates = HE.list_dates()
     if not dates and state["mode"] == "mock":
         with lock:
             cur_syms = list(symbols)
         dates = HE.seed_mock_history(cur_syms, num_days=7)
-    return jsonify({"dates": dates, "today": str(datetime.now(IST).date()), "mode": state["mode"], "prefs": get_prefs()})
+    return jsonify({
+        "dates": dates,
+        "has_data": bool(dates),
+        "today": str(datetime.now(IST).date()),
+        "mode": state["mode"],
+        "prefs": get_prefs(),
+    })
 
 
 @app.get("/api/history/eod")

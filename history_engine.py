@@ -366,7 +366,11 @@ def rank_gradual_leaders(items: list[dict], limit: int = 5) -> tuple[list[dict],
     return bull_pool[:limit], bear_pool[:limit]
 
 
-def persist_session_snapshot(candles_by_sym: dict[str, list], prev_hl_by_sym: dict[str, dict]) -> str | None:
+def persist_session_snapshot(
+    candles_by_sym: dict[str, list],
+    prev_hl_by_sym: dict[str, dict],
+    recompute: bool = True,
+) -> str | None:
     """Persist today's available 5m candles and prior-day H/L into history.db so today is inspectable in /history."""
     rows_5 = []
     rows_1 = []
@@ -380,7 +384,6 @@ def persist_session_snapshot(candles_by_sym: dict[str, list], prev_hl_by_sym: di
             rows_5.append((sym, d, int(ts), float(o), float(h), float(l), float(c), float(v)))
         phl = prev_hl_by_sym.get(sym)
         if phl and phl.get("date") and phl.get("high") is not None and phl.get("low") is not None:
-            pd_ts = int(datetime.fromisoformat(f"{phl['date']}T09:15:00+05:30").timestamp())
             cl = float(phl.get("close") or phl["high"])
             rows_1.append((sym, phl["date"], cl, float(phl["high"]), float(phl["low"]), cl, 0.0))
 
@@ -398,7 +401,12 @@ def persist_session_snapshot(candles_by_sym: dict[str, list], prev_hl_by_sym: di
                 rows_1,
             )
         con.commit()
-    compute_day_once(latest_day, force=True)
+    for d in session_days:
+        _REPLAY_DAY_CACHE.pop(d, None)
+        for k in [k for k in _REPLAY_FRAME_CACHE if k[0] == d]:
+            _REPLAY_FRAME_CACHE.pop(k, None)
+    if recompute:
+        compute_day_once(latest_day, force=True)
     return latest_day
 
 
@@ -548,6 +556,10 @@ def list_dates() -> list[str]:
         rows = con.execute(
             "SELECT day FROM bars_5m GROUP BY day HAVING COUNT(DISTINCT symbol) >= 20 ORDER BY day DESC"
         ).fetchall()
+        if not rows:
+            rows = con.execute(
+                "SELECT day FROM bars_5m GROUP BY day HAVING COUNT(DISTINCT symbol) >= 1 ORDER BY day DESC"
+            ).fetchall()
     return [r["day"] for r in rows]
 
 
@@ -754,10 +766,12 @@ def replay_frame(
 
 
 # ---------- Ingestion (Upstox Historical / Yahoo Public / Mock Fallback) ----------
-def _store_bars(sym: str, bars_5m: list[list], bars_1d: list[list]):
+def _store_bars(sym: str, bars_5m: list[list], bars_1d: list[list]) -> set[str]:
     rows_5 = []
+    touched_days: set[str] = set()
     for ts, o, h, l, c, v in bars_5m:
         day = str(datetime.fromtimestamp(ts, IST).date())
+        touched_days.add(day)
         rows_5.append((sym, day, ts, o, h, l, c, v))
     rows_1 = []
     for ts, o, h, l, c, v in bars_1d:
@@ -775,6 +789,11 @@ def _store_bars(sym: str, bars_5m: list[list], bars_1d: list[list]):
                 rows_1,
             )
         con.commit()
+    for d in touched_days:
+        _REPLAY_DAY_CACHE.pop(d, None)
+        for k in [k for k in _REPLAY_FRAME_CACHE if k[0] == d]:
+            _REPLAY_FRAME_CACHE.pop(k, None)
+    return touched_days
 
 
 def _fetch_yahoo_symbol(sym: str, days: int = 10) -> tuple[list[list], list[list]]:
@@ -880,11 +899,15 @@ def seed_mock_history(symbols: list[str], num_days: int = 7) -> list[str]:
 
 
 def sync_history(symbols: list[str], provider, keys: dict[str, str], days: int = 10, source: str = "auto") -> dict:
-    """Fetch past bars (Upstox -> Yahoo -> Mock) and precompute EOD summaries ONCE per day."""
+    """Fetch past bars (Upstox -> Yahoo -> Mock) and precompute EOD summaries."""
     mode = getattr(provider, "name", "mock")
     if mode == "mock" and source != "yahoo":
         done_days = seed_mock_history(symbols, num_days=min(days, 7))
-        return {"ok": True, "source": "mock", "days": done_days, "computed": len(done_days)}
+        return {"ok": True, "source": "mock", "days": done_days, "computed": len(done_days), "failed": 0}
+
+    touched_days: set[str] = set()
+    touched_lock = threading.Lock()
+    errors: list[str] = []
 
     def worker(sym):
         try:
@@ -894,21 +917,40 @@ def sync_history(symbols: list[str], provider, keys: dict[str, str], days: int =
                 b5, b1 = _fetch_yahoo_symbol(sym, days=days)
                 time.sleep(0.08)
             if b5:
-                _store_bars(sym, b5, b1)
-            return True
-        except Exception:
+                days_set = _store_bars(sym, b5, b1)
+                with touched_lock:
+                    touched_days.update(days_set)
+                return True
+            with touched_lock:
+                if len(errors) < 5:
+                    errors.append(f"{sym}: empty bars")
+            return False
+        except Exception as e:
+            with touched_lock:
+                if len(errors) < 5:
+                    errors.append(f"{sym}: {e}")
             return False
 
-    workers = 4 if mode == "upstox" else 4
+    workers = 4
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        ok_count = sum(1 for ok in ex.map(worker, symbols) if ok)
+        results = list(ex.map(worker, symbols))
+    ok_count = sum(1 for ok in results if ok)
+    fail_count = len(results) - ok_count
 
     all_days = list_dates()
     computed = 0
     for d in all_days:
-        if compute_day_once(d, force=False):
+        if compute_day_once(d, force=(d in touched_days)):
             computed += 1
-    return {"ok": True, "source": "upstox" if mode == "upstox" and source != "yahoo" else "yahoo", "symbols_synced": ok_count, "days": all_days, "computed": computed}
+    return {
+        "ok": True,
+        "source": "upstox" if mode == "upstox" and source != "yahoo" else "yahoo",
+        "symbols_synced": ok_count,
+        "failed": fail_count,
+        "sample_errors": errors,
+        "days": all_days,
+        "computed": computed,
+    }
 
 
 # ---------- Sandbox Option Orders Ledger ----------

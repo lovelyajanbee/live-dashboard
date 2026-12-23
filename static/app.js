@@ -11,7 +11,7 @@ const jset = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } cat
 let prefs = jget("ld-prefs", {
   theme: "light",
   auto_refresh: true,
-  alerts: { enabled: true, sound: true, desktop: false, condition: "cb" },
+  alerts: { enabled: false, sound: false, desktop: false, condition: "aligned_last" },
   layers: { cb: true, pd: true, f15: true, vwap: true, ema: false, vol: true },
   active_list: "all",      // "all" | "bull" | "bear"
   filters: { cb: "all", pd: "all", f15: "all", aligned: false },
@@ -752,10 +752,10 @@ function renderWatchlist(flashSet = new Set()) {
       <td class="num">${f2(r.ltp)}</td>
       <td class="num ${chgCls}">${pctStr(r.chg_pct)}</td>
       <td class="num ${p930Cls} desktop-col">${pctStr(r.post15_pct)}</td>
-      <td class="num ${p930Cls} desktop-col">${f2(scrVal)}</td>
+      <td class="num ${p930Cls}">${f2(scrVal)}</td>
       <td>${cbCell}</td>
-      <td class="ctr">${brkTag(r.pd_break)}</td>
-      <td class="ctr">${brkTag(r.first_break)}</td>
+      <td class="ctr desktop-col">${brkTag(r.pd_break)}</td>
+      <td class="ctr desktop-col">${brkTag(r.first_break)}</td>
       <td class="ctr desktop-col"><span class="logic-badge ${st}" title="${esc(st.toUpperCase())}">${lgIcon}</span></td>
     </tr>`;
   }).join("");
@@ -873,15 +873,40 @@ function pushAlertToast(r) {
   setTimeout(() => el.remove(), 8000);
 }
 
+function alertMatchesCondition(r, cond) {
+  if (!r || !r.cb) return false;
+  if (cond === "aligned_last") {
+    return Boolean(r.aligned_live && r.cb_in_last_candle);
+  }
+  if (cond === "aligned") {
+    return Boolean(r.aligned_live || r.aligned_at_cb);
+  }
+  return true;
+}
+
 function triggerAlertsFor(newRows) {
   const al = prefs.alerts || {};
-  if (!al.enabled) return;
-  const matched = newRows.filter(r => al.condition === "aligned" ? (r.aligned_live || r.aligned_at_cb) : true);
+  if (!al.enabled && !al.desktop) return;
+  const cond = al.condition || "aligned_last";
+  const matched = newRows.filter(r => alertMatchesCondition(r, cond));
   if (!matched.length) return;
-  matched.forEach(r => pushAlertToast(r));
-  beep();
+  if (al.enabled) {
+    matched.forEach(r => pushAlertToast(r));
+    beep();
+  }
   if (al.desktop && "Notification" in window && Notification.permission === "granted") {
-    matched.slice(0, 3).forEach(r => new Notification(`${r.symbol} CB ${r.cb === "up" ? "▲" : "▼"}`, { body: `@ ${r.cb_time} · LTP ₹${f2(r.ltp)}` }));
+    const label = cond === "aligned_last" ? "PD+15m+CB · Last Candle" : (cond === "aligned" ? "PD+15m+CB Aligned" : "CB Breakout");
+    matched.slice(0, 5).forEach(r => {
+      const n = new Notification(`${r.symbol} CB ${r.cb === "up" ? "▲" : "▼"}`, {
+        body: `${label} @ ${r.cb_time} · LTP ₹${f2(r.ltp)} (${pctStr(r.chg_pct)})`,
+        tag: `ld-cb-${r.symbol}`,
+      });
+      n.onclick = () => {
+        try { window.focus(); } catch {}
+        selectSymbol(r.symbol, true, true);
+        n.close();
+      };
+    });
   }
 }
 
@@ -987,6 +1012,37 @@ async function loadLiveReplayFrame(minute) {
   }
 }
 
+async function refreshReplayDates(forceRefresh = false) {
+  const sel = $("lrDateSel");
+  if (sel) sel.innerHTML = '<option value="">Loading…</option>';
+  try {
+    const resp = await fetch(`/api/history/dates${forceRefresh ? "?refresh=1" : ""}`);
+    const d = await resp.json().catch(() => null);
+    if (!resp.ok || !d) {
+      if (sel) sel.innerHTML = '<option value="">Load failed</option>';
+      $("syncMeta").textContent = d?.error || `History load failed (HTTP ${resp.status})`;
+      return [];
+    }
+    replayDates = Array.isArray(d.dates) ? d.dates : [];
+    if (!replayDates.length) {
+      replayDay = null;
+      if (sel) sel.innerHTML = '<option value="">No history dates</option>';
+      $("syncMeta").textContent = "No history dates — click ⟳ Sync";
+      return [];
+    }
+    if (sel) {
+      sel.innerHTML = replayDates.map(day => `<option value="${esc(day)}">${esc(day)}</option>`).join("");
+    }
+    if (!replayDay || !replayDates.includes(replayDay)) replayDay = replayDates[0];
+    if (sel) sel.value = replayDay;
+    return replayDates;
+  } catch (e) {
+    if (sel) sel.innerHTML = '<option value="">Load failed</option>';
+    $("syncMeta").textContent = "History fetch error";
+    return [];
+  }
+}
+
 async function enterLiveReplay() {
   replayActive = true;
   $("liveReplayBtn").classList.add("primary");
@@ -995,23 +1051,45 @@ async function enterLiveReplay() {
   $("statusDot").className = "dot ok";
   $("statusText").textContent = "Replay Mode";
 
-  if (!replayDates.length) {
-    try {
-      const d = await (await fetch("/api/history/dates")).json();
-      replayDates = d.dates || [];
-      $("lrDateSel").innerHTML = replayDates.map(day => `<option value="${esc(day)}">${esc(day)}</option>`).join("");
-      replayDay = replayDates[0] || null;
-    } catch {}
-  } else if (!replayDay) {
-    replayDay = $("lrDateSel").value || replayDates[0] || null;
-  }
-
-  if (replayDay) {
+  const dates = await refreshReplayDates(false);
+  if (dates.length && replayDay) {
     $("lrDateSel").value = replayDay;
     await loadLiveReplayFrame(replayMinute);
-  } else {
-    $("syncMeta").textContent = "No history dates yet";
   }
+}
+
+if ($("lrSyncBtn")) {
+  $("lrSyncBtn").onclick = async () => {
+    const btn = $("lrSyncBtn");
+    btn.disabled = true;
+    btn.textContent = "Syncing…";
+    $("syncMeta").textContent = "Syncing replay history…";
+    try {
+      const resp = await fetch("/api/history/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ days: 10, source: "auto" }),
+      });
+      const r = await resp.json().catch(() => null);
+      if (!resp.ok || !r || r.ok === false) {
+        pushInfoToast(r?.error || `History sync failed (HTTP ${resp.status})`);
+      } else {
+        const msg = r.source === "mock"
+          ? `Seeded ${r.days?.length || 0} mock replay day(s)`
+          : `Synced ${r.symbols_synced || 0} symbols (${r.days?.length || 0} days, ${r.failed || 0} failed)`;
+        pushInfoToast(msg);
+      }
+      const dates = await refreshReplayDates(true);
+      if (dates.length && replayDay && replayActive) {
+        await loadLiveReplayFrame(replayMinute);
+      }
+    } catch {
+      pushInfoToast("Failed to sync replay history.");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "⟳ Sync";
+    }
+  };
 }
 
 async function exitLiveReplay() {
@@ -1189,19 +1267,35 @@ $("chartPrevSel").onchange = () => {
   if (selectedSym) selectSymbol(selectedSym, true);
 };
 
-function saveAlertInputs() {
+async function saveAlertInputs() {
   const al = {
     enabled: $("alEnabled").checked,
     sound: $("alSound").checked,
     desktop: $("alDesktop").checked,
-    condition: $("alCondition").value,
+    condition: $("alCondition").value || "aligned_last",
   };
-  if (al.desktop && "Notification" in window && Notification.permission === "default") {
-    Notification.requestPermission().catch(() => {});
+  let statusNote = "Alert preferences saved.";
+  if (al.desktop) {
+    if (!("Notification" in window)) {
+      al.desktop = false;
+      $("alDesktop").checked = false;
+      statusNote = "Browser does not support desktop notifications.";
+    } else if (Notification.permission === "default") {
+      try {
+        const perm = await Notification.requestPermission();
+        statusNote = perm === "granted"
+          ? "Desktop notifications enabled."
+          : "Desktop notification permission was not granted.";
+      } catch {
+        statusNote = "Could not request desktop notification permission.";
+      }
+    } else if (Notification.permission === "denied") {
+      statusNote = "Desktop notifications blocked in browser settings.";
+    }
   }
   savePrefs({ alerts: al });
-  $("alertSaveMsg").textContent = "Alert preferences saved.";
-  setTimeout(() => { $("alertSaveMsg").textContent = ""; }, 2000);
+  $("alertSaveMsg").textContent = statusNote;
+  setTimeout(() => { $("alertSaveMsg").textContent = ""; }, 2800);
 }
 ["alEnabled", "alSound", "alDesktop", "alCondition"].forEach(id => $(id).onchange = saveAlertInputs);
 
@@ -1258,10 +1352,10 @@ function applyPrefsToUI() {
   applyThemeUI();
   $("autoRefresh").checked = prefs.auto_refresh !== false;
   const al = prefs.alerts || {};
-  $("alEnabled").checked = al.enabled !== false;
-  $("alSound").checked = al.sound !== false;
-  $("alDesktop").checked = !!al.desktop;
-  $("alCondition").value = al.condition || "cb";
+  $("alEnabled").checked = Boolean(al.enabled);
+  $("alSound").checked = Boolean(al.sound);
+  $("alDesktop").checked = Boolean(al.desktop);
+  $("alCondition").value = al.condition || "aligned_last";
   const cs = prefs.cb_start || "09:15";
   const ce = prefs.cb_end || "10:00";
   $("cbStartSel").value = cs;

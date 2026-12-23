@@ -50,7 +50,10 @@
     <div class="rb-row">
       <div class="rb-left">
         <span class="pill replay-tag">REPLAY</span>
-        <select id="lrDateSel" class="hdr-select" title="Select replay session date"></select>
+        <select id="lrDateSel" class="hdr-select" title="Select replay session date">
+          <option value="">No dates yet</option>
+        </select>
+        <button class="btn-xs" id="lrSyncBtn" type="button" title="Sync past days into replay history (works outside market hours)">⟳ Sync</button>
         <button class="btn primary" id="lrPlayBtn" type="button">▶ Play</button>
         <span class="rb-clock" id="lrClock">10:00 · 45m</span>
         <select id="lrSpeedSel" class="hdr-select" title="Replay speed">
@@ -147,10 +150,10 @@
             <col class="col-ltp">
             <col class="col-chg">
             <col class="col-p10 desktop-col">
-            <col class="col-scr desktop-col">
+            <col class="col-scr">
             <col class="col-cb">
-            <col class="col-pd">
-            <col class="col-f15">
+            <col class="col-pd desktop-col">
+            <col class="col-f15 desktop-col">
             <col class="col-lg desktop-col">
           </colgroup>
           <thead>
@@ -159,10 +162,10 @@
               <th data-sort="ltp" class="num">LTP</th>
               <th data-sort="chg_pct" class="num">Chg%</th>
               <th data-sort="post15_pct" class="num desktop-col" title="Current price move % after 09:30 close">9:30+</th>
-              <th data-sort="gradual_score" class="num desktop-col" title="Positive post-9:30 strength score">Scr</th>
+              <th data-sort="gradual_score" class="num" title="Positive post-9:30 strength score">Scr</th>
               <th data-sort="cb_sort">CB</th>
-              <th data-sort="pd_break" class="ctr" title="Previous Day High/Low Break">PD</th>
-              <th data-sort="first_break" class="ctr" title="First 15m High/Low Break">15m</th>
+              <th data-sort="pd_break" class="ctr desktop-col" title="Previous Day High/Low Break">PD</th>
+              <th data-sort="first_break" class="ctr desktop-col" title="First 15m High/Low Break">15m</th>
               <th data-sort="logic_status" class="ctr desktop-col" title="Logic: Worked (✓) / Partial (◐) / Missed (✗)">Lg</th>
             </tr>
           </thead>
@@ -475,8 +478,8 @@
 
           <label class="setting-row">
             <div>
-              <strong>Enable CB Breakout Alerts</strong>
-              <small>Show toast popups when a stock triggers a new CB breakout after CB end</small>
+              <strong>Enable Alerts (Off by default)</strong>
+              <small>Show toast popups when a stock matches the trigger condition below</small>
             </div>
             <input type="checkbox" id="alEnabled">
           </label>
@@ -484,7 +487,7 @@
           <label class="setting-row">
             <div>
               <strong>Sound Beep</strong>
-              <small>Play a short audio chime on new matches</small>
+              <small>Play a short audio chime on matching alerts</small>
             </div>
             <input type="checkbox" id="alSound">
           </label>
@@ -492,7 +495,7 @@
           <label class="setting-row">
             <div>
               <strong>Browser Desktop Notifications</strong>
-              <small>Send OS notification when browser permission is granted</small>
+              <small>Send OS/desktop notification on matching alerts (same trigger condition)</small>
             </div>
             <input type="checkbox" id="alDesktop">
           </label>
@@ -500,11 +503,12 @@
           <div class="setting-row">
             <div>
               <strong>Alert Trigger Condition</strong>
-              <small>Fire on any CB or only when CB + PD + 15m align</small>
+              <small>Default: PD, 15m, and CB all match and CB occurred in the last closed 5m candle</small>
             </div>
             <select id="alCondition">
-              <option value="cb">Any CB (after 10:00)</option>
-              <option value="aligned">CB + PD + 15m Aligned</option>
+              <option value="aligned_last">PD + 15m + CB Match (Last Candle)</option>
+              <option value="aligned">CB + PD + 15m Aligned (Any Time)</option>
+              <option value="cb">Any CB (after CB end)</option>
             </select>
           </div>
 
