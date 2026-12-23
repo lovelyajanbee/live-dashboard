@@ -14,6 +14,7 @@ from flask import Flask, has_request_context, jsonify, redirect, request, send_f
 import history_engine as HE
 from providers import (
     DATA,
+    IS_SERVERLESS,
     IST,
     MockProvider,
     TokenRejectedError,
@@ -48,7 +49,8 @@ def load_env():
 load_env()
 PORT = int(os.environ.get("PORT", "8820"))
 HOST = os.environ.get("HOST", "127.0.0.1").strip() or "127.0.0.1"
-RATE_PER_SEC = float(os.environ.get("RATE_PER_SEC", "8"))
+DEFAULT_RPS = "12" if IS_SERVERLESS else "8"
+RATE_PER_SEC = float(os.environ.get("RATE_PER_SEC", DEFAULT_RPS))
 
 lock = threading.Lock()
 wake_event = threading.Event()
@@ -66,10 +68,12 @@ history_sync_lock = threading.Lock()
 
 state = {
     "mode": "mock",
+    "serverless": IS_SERVERLESS,
     "has_token": False,
     "has_sandbox_token": False,
     "market_open": False,
     "symbols_count": 0,
+    "candles_loaded": 0,
     "last_candle_sync": None,
     "last_ltp_sync": None,
     "last_error": None,
@@ -140,6 +144,13 @@ def _sandbox_token() -> str:
 def _state_for_request() -> dict:
     with lock:
         snap = dict(state)
+        cur_syms = list(symbols)
+        c_cnt = sum(1 for s in cur_syms if candles.get(s))
+        p_cnt = sum(1 for s in cur_syms if prev_hl.get(s))
+    snap["serverless"] = IS_SERVERLESS
+    snap["candles_loaded"] = c_cnt
+    if p_cnt > (snap.get("pd_loaded") or 0):
+        snap["pd_loaded"] = p_cnt
     tok = _sandbox_token()
     snap["has_sandbox_token"] = bool(tok)
     if has_request_context() and (session.get("sandbox_token") or "").strip():
@@ -177,9 +188,11 @@ def init_provider():
         auto_seen.clear()
         state.update(
             mode=mode,
+            serverless=IS_SERVERLESS,
             has_token=bool(token),
             has_sandbox_token=bool(sb_tok),
             symbols_count=len(loaded_syms),
+            candles_loaded=0,
             pd_total=len(loaded_syms),
             pd_loaded=0,
             pd_error=None,
@@ -306,6 +319,89 @@ def _persist_today_to_history():
             HE.compute_day_once(latest_day, force=True, cb_start=cb_start, cb_end=cb_end)
     except Exception as e:
         print(f"history snapshot error: {e}", flush=True)
+
+
+def _sync_symbol_one(sym: str, cur_prov, cur_key: str, fetch_pd: bool = True):
+    """Fetch 5m intraday bars (and missing PD H/L) for a single symbol synchronously."""
+    try:
+        bars = cur_prov.intraday_5m(cur_key)
+        if bars:
+            d = datetime.fromtimestamp(bars[-1][0], IST).date()
+            bars = [x for x in bars if datetime.fromtimestamp(x[0], IST).date() == d]
+        with lock:
+            candles[sym] = bars
+    except TokenRejectedError as e:
+        state["token_error"] = str(e)
+        state["last_error"] = str(e)
+        return
+    except Exception as e:
+        state["last_error"] = f"{sym}: {e}"
+
+    if fetch_pd and not state["token_error"]:
+        today = session_date(sym)
+        with lock:
+            existing_pd = prev_hl.get(sym)
+        if not (existing_pd and existing_pd.get("for") == str(today)):
+            try:
+                for t, o, h, l, cl, v in reversed(cur_prov.daily(cur_key)):
+                    d = datetime.fromtimestamp(t, IST).date()
+                    if d < today:
+                        with lock:
+                            prev_hl[sym] = {"for": str(today), "date": str(d), "high": h, "low": l, "close": cl}
+                        return
+            except TokenRejectedError as e:
+                state["token_error"] = str(e)
+                state["pd_error"] = str(e)
+            except Exception as e:
+                state["pd_error"] = f"{sym}: {e}"
+
+
+def _run_sync_batch(offset: int = 0, limit: int = 20) -> dict:
+    """Synchronous chunked sync for serverless environments (avoids background thread freezing)."""
+    with lock:
+        cur_syms = list(symbols)
+        cur_keys = dict(keys)
+        cur_prov = provider
+    total = len(cur_syms)
+    offset = max(0, min(offset, total))
+    limit = max(1, min(limit, 50))
+    batch = cur_syms[offset:offset + limit]
+    if not sync_lock.acquire(blocking=False):
+        return {"ok": True, "skipped": "already_syncing", "offset": offset, "next_offset": offset, "total": total, "done": False, "state": _state_for_request()}
+    try:
+        state["syncing"] = True
+        state["token_error"] = None
+        if batch:
+            pmap(lambda s: _sync_symbol_one(s, cur_prov, cur_keys.get(s, s), fetch_pd=True), batch, workers=8)
+        next_offset = min(total, offset + len(batch))
+        done = next_offset >= total
+        with lock:
+            c_cnt = sum(1 for s in cur_syms if candles.get(s))
+            p_cnt = sum(1 for s in cur_syms if prev_hl.get(s))
+        state["candles_loaded"] = c_cnt
+        state["pd_loaded"] = p_cnt
+        state["pd_total"] = total
+        if done:
+            state["last_candle_sync"] = datetime.now(IST).isoformat(timespec="seconds")
+            if state["mode"] == "upstox":
+                with lock:
+                    _save_prev_cache(dict(prev_hl))
+            sync_ltp()
+            _persist_today_to_history()
+        return {
+            "ok": True,
+            "serverless": True,
+            "offset": offset,
+            "next_offset": next_offset,
+            "total": total,
+            "done": done,
+            "candles_loaded": c_cnt,
+            "pd_loaded": p_cnt,
+            "state": _state_for_request(),
+        }
+    finally:
+        state["syncing"] = False
+        sync_lock.release()
 
 
 def full_sync():
@@ -1141,6 +1237,8 @@ def api_sandbox_squareoff():
 
 @app.get("/api/watchlist")
 def api_watchlist():
+    if state["mode"] == "mock" and not candles and not state["syncing"]:
+        full_sync()
     if request.args.get("live", "1") == "1":
         sync_ltp()
     prefs = get_prefs()
@@ -1181,6 +1279,13 @@ def api_candles(symbol):
         live_px = ltp.get(sym)
         cur_prov = provider
         cur_key = keys.get(sym)
+    # On-demand fetch for serverless / cold start so clicking any stock loads immediately
+    if not bars and cur_key and not state["token_error"]:
+        _sync_symbol_one(sym, cur_prov, cur_key, fetch_pd=(p_hl is None))
+        with lock:
+            bars = [list(x) for x in (candles.get(sym) or [])]
+            p_hl = prev_hl.get(sym)
+            live_px = ltp.get(sym)
     meta = compute_symbol_metrics(sym, bars, p_hl, live_px)
     session_start_ts = bars[0][0] if bars else None
     out_bars = bars
@@ -1201,8 +1306,16 @@ def api_candles(symbol):
 
 @app.post("/api/refresh")
 def api_refresh():
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
+    body = request.get_json(silent=True) or {}
+    run_sync = IS_SERVERLESS or request.args.get("sync") == "1" or body.get("sync")
+    if run_sync:
+        offset = int(request.args.get("offset") or body.get("offset") or 0)
+        limit = int(request.args.get("limit") or body.get("limit") or 20)
+        return jsonify(_run_sync_batch(offset=offset, limit=limit))
     threading.Thread(target=full_sync, daemon=True).start()
-    return jsonify({"ok": True, "state": dict(state)})
+    return jsonify({"ok": True, "state": _state_for_request()})
 
 
 # ---------- History, EOD Analysis & Replay Endpoints ----------
@@ -1291,7 +1404,19 @@ def api_history_sync():
             cur_syms = list(symbols)
             cur_prov = provider
             cur_keys = dict(keys)
-        res = HE.sync_history(cur_syms, cur_prov, cur_keys, days=days, source=source)
+        total = len(cur_syms)
+        offset = body.get("offset")
+        limit = body.get("limit")
+        if offset is not None or (IS_SERVERLESS and getattr(cur_prov, "name", "mock") != "mock"):
+            off = max(0, min(int(offset or 0), total))
+            lim = max(1, min(int(limit or 25), 50))
+            batch_syms = cur_syms[off:off + lim]
+            res = HE.sync_history(batch_syms, cur_prov, cur_keys, days=days, source=source)
+            nxt = min(total, off + len(batch_syms))
+            res.update({"offset": off, "next_offset": nxt, "total": total, "done": nxt >= total})
+        else:
+            res = HE.sync_history(cur_syms, cur_prov, cur_keys, days=days, source=source)
+            res.update({"offset": 0, "next_offset": total, "total": total, "done": True})
         if body.get("force"):
             for d in res.get("days", []):
                 HE.compute_day_once(d, force=True)
@@ -1307,7 +1432,7 @@ _bg_started = False
 
 def start_background_sync():
     global _bg_started
-    if os.environ.get("LD_DISABLE_BG") == "1":
+    if os.environ.get("LD_DISABLE_BG") == "1" or IS_SERVERLESS:
         return
     with _bg_lock:
         if _bg_started:

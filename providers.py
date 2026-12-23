@@ -14,9 +14,11 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
+from requests.adapters import HTTPAdapter
 
 IST = ZoneInfo("Asia/Kolkata")
 ROOT = Path(__file__).resolve().parent
+IS_SERVERLESS = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
 
 
 def _resolve_data_dir() -> Path:
@@ -148,6 +150,8 @@ class UpstoxProvider:
     def __init__(self, token: str, rate_per_sec: float = 8.0):
         self.token = token.strip()
         self.s = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        self.s.mount("https://", adapter)
         self.s.headers.update({"Authorization": f"Bearer {self.token}", "Accept": "application/json"})
         self.key_to_symbol: dict[str, str] = {}
         self._gap = 1.0 / max(1.0, float(rate_per_sec))
@@ -165,17 +169,19 @@ class UpstoxProvider:
 
     def _get(self, path: str, **params):
         last = None
-        for attempt in range(5):
+        attempts = 3 if IS_SERVERLESS else 5
+        req_timeout = 8 if IS_SERVERLESS else 20
+        for attempt in range(attempts):
             self._throttle()
             try:
-                r = self.s.get(UPSTOX_BASE + path, params=params or None, timeout=20)
+                r = self.s.get(UPSTOX_BASE + path, params=params or None, timeout=req_timeout)
             except requests.RequestException as e:
                 last = e
-                time.sleep(1 + attempt)
+                time.sleep(0.5 if IS_SERVERLESS else (1 + attempt))
                 continue
             if r.status_code == 429:
                 last = RuntimeError("rate limited (429)")
-                time.sleep(2 * (attempt + 1))
+                time.sleep((0.7 if IS_SERVERLESS else 2.0) * (attempt + 1))
                 continue
             if r.status_code in (401, 403):
                 raise TokenRejectedError(f"Upstox token rejected ({r.status_code}). Update your token in Upstox Setup.")

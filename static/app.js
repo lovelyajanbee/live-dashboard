@@ -1065,20 +1065,35 @@ if ($("lrSyncBtn")) {
     btn.textContent = "Syncing…";
     $("syncMeta").textContent = "Syncing replay history…";
     try {
-      const resp = await fetch("/api/history/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ days: 10, source: "auto" }),
-      });
-      const r = await resp.json().catch(() => null);
-      if (!resp.ok || !r || r.ok === false) {
-        pushInfoToast(r?.error || `History sync failed (HTTP ${resp.status})`);
-      } else if (r.skipped === "already_syncing") {
-        pushInfoToast("History sync is already running.");
-      } else {
-        const msg = r.source === "mock"
-          ? `Seeded ${r.days?.length || 0} mock replay day(s)`
-          : `Synced ${r.symbols_synced || 0} symbols (${r.days?.length || 0} days, ${r.failed || 0} failed)`;
+      let offset = 0;
+      let totalSynced = 0;
+      let lastRes = null;
+      while (true) {
+        const resp = await fetch("/api/history/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ days: 10, source: "auto", offset, limit: 25 }),
+        });
+        const r = await resp.json().catch(() => null);
+        if (!resp.ok || !r || r.ok === false) {
+          pushInfoToast(r?.error || `History sync failed (HTTP ${resp.status})`);
+          break;
+        }
+        if (r.skipped === "already_syncing") {
+          pushInfoToast("History sync is already running.");
+          break;
+        }
+        lastRes = r;
+        totalSynced += Number(r.symbols_synced || 0);
+        if (r.done !== false || !r.next_offset || r.next_offset <= offset) break;
+        offset = r.next_offset;
+        btn.textContent = `${offset}/${r.total}…`;
+        $("syncMeta").textContent = `History sync ${offset}/${r.total}…`;
+      }
+      if (lastRes) {
+        const msg = lastRes.source === "mock"
+          ? `Seeded ${lastRes.days?.length || 0} mock replay day(s)`
+          : `Synced ${totalSynced} symbols (${lastRes.days?.length || 0} days)`;
         pushInfoToast(msg);
       }
       const dates = await refreshReplayDates(true);
@@ -1138,6 +1153,8 @@ $("lrPlayBtn").onclick = () => {
 };
 
 let firstLoad = true;
+let autoBatchStarted = false;
+let batchSyncRunning = false;
 async function pollWatchlist() {
   if (replayActive) return;
   try {
@@ -1190,31 +1207,76 @@ async function pollWatchlist() {
       const first = shownSymbols[0] || rows[0]?.symbol;
       if (first) selectSymbol(first, true);
     }
+
+    // In serverless hosts (Vercel), kick off foreground batch sync on cold start automatically
+    if (
+      res.state?.serverless &&
+      res.state?.mode === "upstox" &&
+      !res.state?.token_error &&
+      (res.state?.candles_loaded || 0) === 0 &&
+      !autoBatchStarted &&
+      !batchSyncRunning
+    ) {
+      autoBatchStarted = true;
+      triggerBackendManualSync($("refreshBtn"), "⟳ Sync", true);
+    }
   } catch (e) {
     $("statusDot").className = "dot err";
     $("statusText").textContent = "Server offline";
   }
 }
 
-async function triggerBackendManualSync(btnEl, defaultLbl) {
+async function triggerBackendManualSync(btnEl, defaultLbl, silentAuto = false) {
+  if (batchSyncRunning) return;
+  batchSyncRunning = true;
   if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Syncing…"; }
+  let isBatchMode = false;
   try {
-    const resp = await fetch("/api/refresh", { method: "POST" });
-    const r = await resp.json().catch(() => null);
-    if (!resp.ok || (r && r.ok === false)) {
-      pushInfoToast(r?.error || `Sync rejected (HTTP ${resp.status})`);
-    } else if (r?.skipped === "already_syncing") {
-      pushInfoToast("Backend sync is already running.");
-    } else {
-      pushInfoToast("Backend sync started.");
+    let offset = 0;
+    while (true) {
+      const resp = await fetch("/api/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ offset, limit: 20 }),
+      });
+      const r = await resp.json().catch(() => null);
+      if (!resp.ok || (r && r.ok === false)) {
+        pushInfoToast(r?.error || `Sync rejected (HTTP ${resp.status})`);
+        break;
+      }
+      if (r?.skipped === "already_syncing") {
+        if (!silentAuto) pushInfoToast("Backend sync is already running.");
+        break;
+      }
+      if (r?.serverless) {
+        isBatchMode = true;
+        if (btnEl && !r.done) btnEl.textContent = `${r.next_offset}/${r.total}…`;
+        if ($("syncMeta")) $("syncMeta").textContent = r.done ? "Finalizing sync…" : `Syncing ${r.next_offset}/${r.total}…`;
+        if (r.done || !r.next_offset || r.next_offset <= offset) {
+          await pollWatchlist();
+          if (selectedSym) await selectSymbol(selectedSym, false);
+          if (!silentAuto) pushInfoToast(`Synced ${r.candles_loaded || r.total} symbols.`);
+          break;
+        }
+        offset = r.next_offset;
+        if (offset % 60 === 0) await pollWatchlist();
+      } else {
+        if (!silentAuto) pushInfoToast("Backend sync started.");
+        break;
+      }
     }
   } catch {
     pushInfoToast("Failed to reach backend.");
   } finally {
-    setTimeout(async () => {
-      await pollWatchlist();
+    batchSyncRunning = false;
+    if (isBatchMode) {
       if (btnEl) { btnEl.disabled = false; btnEl.textContent = defaultLbl; }
-    }, 1500);
+    } else {
+      setTimeout(async () => {
+        await pollWatchlist();
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = defaultLbl; }
+      }, 1500);
+    }
   }
 }
 

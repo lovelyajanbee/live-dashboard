@@ -399,22 +399,31 @@ $("syncYahooBtn").onclick = async () => {
   btn.disabled = true;
   btn.textContent = "Syncing…";
   try {
-    const resp = await fetch("/api/history/sync", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ days: 10 }),
-    });
-    const res = await resp.json().catch(() => null);
-    if (!resp.ok || !res || res.ok === false) {
-      $("histSummaryPill").textContent = res?.error || `Sync failed (HTTP ${resp.status})`;
-      return;
-    }
-    if (res.skipped === "already_syncing") {
-      $("histSummaryPill").textContent = "History sync already running…";
-      return;
+    let offset = 0;
+    let lastRes = null;
+    while (true) {
+      const resp = await fetch("/api/history/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ days: 10, offset, limit: 25 }),
+      });
+      const res = await resp.json().catch(() => null);
+      if (!resp.ok || !res || res.ok === false) {
+        $("histSummaryPill").textContent = res?.error || `Sync failed (HTTP ${resp.status})`;
+        return;
+      }
+      if (res.skipped === "already_syncing") {
+        $("histSummaryPill").textContent = "History sync already running…";
+        return;
+      }
+      lastRes = res;
+      if (res.done !== false || !res.next_offset || res.next_offset <= offset) break;
+      offset = res.next_offset;
+      btn.textContent = `${offset}/${res.total}…`;
+      $("histSummaryPill").textContent = `Syncing ${offset}/${res.total}…`;
     }
     await bootHistory();
-    $("histSummaryPill").textContent = `Synced (${res.source || "ok"}): ${(res.days || []).length} days`;
+    $("histSummaryPill").textContent = `Synced (${lastRes?.source || "ok"}): ${(lastRes?.days || []).length} days`;
   } finally {
     btn.disabled = false;
     btn.textContent = "⟳ Sync Past Days";
