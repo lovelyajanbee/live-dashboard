@@ -13,7 +13,7 @@ let prefs = jget("ld-prefs", {
   auto_refresh: true,
   alerts: { enabled: true, sound: true, desktop: false, condition: "cb" },
   layers: { cb: true, pd: true, f15: true, vwap: true, ema: false, vol: true },
-  active_list: "auto",     // "auto" | "all" | "custom:<name>"
+  active_list: "all",      // "all" | "bull" | "bear"
   filters: { cb: "all", pd: "all", f15: "all", aligned: false },
   sort_key: "cb_sort",
   sort_dir: -1,
@@ -22,18 +22,46 @@ let prefs = jget("ld-prefs", {
   cb_end: "10:00",
   chart_prev_session: true,
   order_dock_open: true,
-  pos_refresh_sec: 3,
-  custom_lists: {},
-  cleared_auto: { date: "", items: {} },
+  pos_refresh_sec: 30,
+  custom_lists: { Bull: [], Bear: [] },
 });
+
+function normalizeFixedLists(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const out = { Bull: [], Bear: [] };
+  ["Bull", "Bear"].forEach(name => {
+    let vals = src[name];
+    if (!Array.isArray(vals)) {
+      const k = Object.keys(src).find(x => x.trim().toLowerCase() === name.toLowerCase());
+      vals = k ? src[k] : [];
+    }
+    const seen = new Set();
+    out[name] = (Array.isArray(vals) ? vals : []).reduce((acc, s) => {
+      const sym = String(s || "").trim().toUpperCase();
+      if (sym && !seen.has(sym)) { seen.add(sym); acc.push(sym); }
+      return acc;
+    }, []);
+  });
+  return out;
+}
+
+function normalizeActiveList(val) {
+  const v = String(val || "").trim().toLowerCase();
+  if (v === "bull" || v === "custom:bull") return "bull";
+  if (v === "bear" || v === "custom:bear") return "bear";
+  return "all";
+}
+
+prefs.custom_lists = normalizeFixedLists(prefs.custom_lists);
+prefs.active_list = normalizeActiveList(prefs.active_list);
 
 let rows = [];
 let bySymbol = {};
 let shownSymbols = [];
 let selectedSym = jget("ld-sel", null);
 let lastCandleSync = null;
-let knownAuto = new Set();
-let autoInitialized = false;
+let knownCb = new Set();
+let cbInitialized = false;
 let currentBars = [];
 let currentMeta = null;
 let currentSessionStartTs = null;
@@ -49,6 +77,10 @@ function savePrefs(patch) {
   for (const [k, v] of Object.entries(patch)) {
     if (["alerts", "layers", "filters"].includes(k) && typeof v === "object" && v !== null) {
       prefs[k] = { ...(prefs[k] || {}), ...v };
+    } else if (k === "custom_lists") {
+      prefs.custom_lists = normalizeFixedLists(v);
+    } else if (k === "active_list") {
+      prefs.active_list = normalizeActiveList(v);
     } else {
       prefs[k] = v;
     }
@@ -70,8 +102,8 @@ function hydrateFromServerPrefs(sp) {
     alerts: { ...prefs.alerts, ...(sp.alerts || {}) },
     layers: { ...prefs.layers, ...(sp.layers || {}) },
     filters: { ...prefs.filters, ...(sp.filters || {}) },
-    custom_lists: sp.custom_lists || prefs.custom_lists || {},
-    cleared_auto: sp.cleared_auto || prefs.cleared_auto || { date: "", items: {} },
+    custom_lists: normalizeFixedLists(sp.custom_lists || prefs.custom_lists),
+    active_list: normalizeActiveList(sp.active_list || prefs.active_list),
   };
   jset("ld-prefs", prefs);
   try { localStorage.setItem("ld-theme", prefs.theme === "dark" ? "dark" : "light"); } catch {}
@@ -430,190 +462,185 @@ $("layerPills").onclick = e => {
   renderChartData(false);
 };
 
-// ---------- Auto Watchlist Clear / Restore & Custom Lists ----------
-const todayStr = () => new Date(Date.now() + 19800 * 1000).toISOString().slice(0, 10);
-
-function isAutoCleared(r) {
-  const ca = prefs.cleared_auto || {};
-  if (ca.date !== todayStr()) return false;
-  const clearedTs = (ca.items || {})[r.symbol];
-  return clearedTs != null && (r.cb_ts || 0) <= clearedTs;
-}
-
-function clearedCountToday() {
-  const ca = prefs.cleared_auto || {};
-  if (ca.date !== todayStr()) return 0;
-  return Object.keys(ca.items || {}).length;
-}
-
-function activeCustomName() {
-  if (prefs.active_list?.startsWith("custom:")) return prefs.active_list.slice(7);
-  return null;
-}
-
-function ensureTargetListName() {
-  const typed = $("saveListName").value.trim();
-  if (typed) return typed;
-  const cur = activeCustomName();
-  if (cur) return cur;
-  const names = Object.keys(prefs.custom_lists || {});
-  if (names.length) return names[0];
-  return "My Picks";
-}
-
-function refreshCustomSelect() {
-  const lists = prefs.custom_lists || {};
-  const names = Object.keys(lists);
-  $("customCount").textContent = names.length;
-  const sel = $("customListSel");
-  sel.innerHTML = names.length
-    ? names.map(n => `<option value="${esc(n)}">${esc(n)} (${lists[n].length})</option>`).join("")
-    : `<option value="">No custom lists yet</option>`;
-  const cur = activeCustomName();
-  if (cur && lists[cur]) sel.value = cur;
-  $("delListBtn").disabled = !names.length;
-  $("addStockBtn").disabled = !names.length && !rows.length;
+// ---------- Fixed Bull & Bear Watchlists + Click-Only Dropdown Menus ----------
+function fixedLists() {
+  prefs.custom_lists = normalizeFixedLists(prefs.custom_lists);
+  return prefs.custom_lists;
 }
 
 function setActiveTab(mode) {
-  if (mode === "custom") {
-    const names = Object.keys(prefs.custom_lists || {});
-    const pick = activeCustomName() && prefs.custom_lists[activeCustomName()]
-      ? activeCustomName()
-      : (names[0] || "");
-    savePrefs({ active_list: pick ? "custom:" + pick : "custom:" });
-  } else {
-    savePrefs({ active_list: mode });
-  }
+  savePrefs({ active_list: normalizeActiveList(mode) });
+  closeAllWatchlistMenus();
   applyTabUI();
   renderWatchlist();
 }
 
 function applyTabUI() {
-  const mode = prefs.active_list?.startsWith("custom:") ? "custom" : (prefs.active_list || "auto");
-  $("tabAuto").classList.toggle("active", mode === "auto");
+  const mode = normalizeActiveList(prefs.active_list);
+  const lists = fixedLists();
   $("tabAll").classList.toggle("active", mode === "all");
-  $("tabCustom").classList.toggle("active", mode === "custom");
-  $("customBar").hidden = mode !== "custom";
-  $("clearAutoBtn").hidden = mode !== "auto";
-  const clCnt = clearedCountToday();
-  $("restoreAutoBtn").hidden = mode !== "auto" || clCnt === 0;
-  if (clCnt > 0) $("restoreAutoBtn").textContent = `Restore (${clCnt})`;
-  refreshCustomSelect();
+  $("tabBull").classList.toggle("active", mode === "bull");
+  $("tabBear").classList.toggle("active", mode === "bear");
+  $("bullCount").textContent = lists.Bull.length;
+  $("bearCount").textContent = lists.Bear.length;
 }
 
-$("tabAuto").onclick = () => setActiveTab("auto");
 $("tabAll").onclick = () => setActiveTab("all");
-$("tabCustom").onclick = () => setActiveTab("custom");
+$("tabBull").onclick = () => setActiveTab("bull");
+$("tabBear").onclick = () => setActiveTab("bear");
 
-$("customListSel").onchange = () => {
-  const name = $("customListSel").value;
-  if (!name) return;
-  savePrefs({ active_list: "custom:" + name });
-  renderWatchlist();
-};
-
-$("createListBtn").onclick = () => {
-  const name = $("newListName").value.trim();
-  if (!name) return;
-  const lists = { ...(prefs.custom_lists || {}) };
-  if (!lists[name]) lists[name] = [];
-  $("newListName").value = "";
-  savePrefs({ custom_lists: lists, active_list: "custom:" + name });
-  applyTabUI();
-  renderWatchlist();
-};
-$("newListName").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); $("createListBtn").click(); } });
-
-$("delListBtn").onclick = () => {
-  const cur = $("customListSel").value;
-  if (!cur) return;
-  const lists = { ...(prefs.custom_lists || {}) };
-  delete lists[cur];
-  const nextName = Object.keys(lists)[0];
-  savePrefs({ custom_lists: lists, active_list: nextName ? "custom:" + nextName : "custom:" });
-  applyTabUI();
-  renderWatchlist();
-};
-
-function addSymbolToList(listName, sym) {
-  sym = (sym || "").trim().toUpperCase();
+function toggleSymbolInFixedList(listName, sym) {
+  if (listName !== "Bull" && listName !== "Bear") return;
+  sym = String(sym || "").trim().toUpperCase();
   if (!sym) return;
-  const lists = { ...(prefs.custom_lists || {}) };
-  const arr = [...(lists[listName] || [])];
-  if (!arr.includes(sym)) arr.push(sym);
-  lists[listName] = arr;
-  savePrefs({ custom_lists: lists });
-  refreshCustomSelect();
+  const lists = fixedLists();
+  const next = { Bull: [...lists.Bull], Bear: [...lists.Bear] };
+  const idx = next[listName].indexOf(sym);
+  if (idx >= 0) next[listName].splice(idx, 1);
+  else next[listName].push(sym);
+  savePrefs({ custom_lists: next });
+  applyTabUI();
   renderWatchlist();
 }
 
-function toggleSymbolInActiveOrFirstList(sym) {
-  const lists = { ...(prefs.custom_lists || {}) };
-  let target = activeCustomName();
-  if (!target || !lists[target]) {
-    target = Object.keys(lists)[0] || "My Picks";
-    if (!lists[target]) lists[target] = [];
-  }
-  const arr = [...lists[target]];
-  const idx = arr.indexOf(sym);
-  if (idx >= 0) arr.splice(idx, 1);
-  else arr.push(sym);
-  lists[target] = arr;
-  savePrefs({ custom_lists: lists });
-  refreshCustomSelect();
-  renderWatchlist();
+// Click-only dropdown state
+let rowMenuSym = null;
+
+function closeSaveMenu() {
+  const menu = $("saveMenu");
+  const btn = $("saveMenuBtn");
+  if (menu) menu.hidden = true;
+  if (btn) btn.setAttribute("aria-expanded", "false");
 }
 
-$("addStockBtn").onclick = () => {
-  const sym = $("addStockInput").value.trim().toUpperCase();
-  if (!sym) return;
-  if (rows.length && !bySymbol[sym]) {
-    pushInfoToast(`${sym} is not in the active F&O list.`);
+function closeRowListMenu() {
+  rowMenuSym = null;
+  const menu = $("rowListMenu");
+  if (menu) menu.hidden = true;
+}
+
+function closeAllWatchlistMenus() {
+  closeSaveMenu();
+  closeRowListMenu();
+}
+
+function openSaveMenu() {
+  closeRowListMenu();
+  const menu = $("saveMenu");
+  const btn = $("saveMenuBtn");
+  if (!menu || !btn) return;
+  const cnt = shownSymbols.length;
+  $("saveMenuTitle").textContent = `Save ${cnt} filtered stock${cnt === 1 ? "" : "s"}`;
+  menu.querySelectorAll("[data-save-action^='add-'], [data-save-action^='replace-']").forEach(el => {
+    el.disabled = cnt === 0;
+  });
+  menu.hidden = false;
+  btn.setAttribute("aria-expanded", "true");
+}
+
+if ($("saveMenuBtn")) {
+  $("saveMenuBtn").onclick = e => {
+    e.stopPropagation();
+    const menu = $("saveMenu");
+    if (menu && menu.hidden) openSaveMenu();
+    else closeSaveMenu();
+  };
+}
+
+if ($("saveMenu")) {
+  $("saveMenu").onclick = e => {
+    e.stopPropagation();
+    const item = e.target.closest("[data-save-action]");
+    if (!item || item.disabled) return;
+    const action = item.dataset.saveAction;
+    const lists = fixedLists();
+    const next = { Bull: [...lists.Bull], Bear: [...lists.Bear] };
+    if (action === "add-bull") {
+      next.Bull = [...new Set([...next.Bull, ...shownSymbols])];
+      pushInfoToast(`Added ${shownSymbols.length} filtered stock${shownSymbols.length === 1 ? "" : "s"} to Bull`);
+    } else if (action === "add-bear") {
+      next.Bear = [...new Set([...next.Bear, ...shownSymbols])];
+      pushInfoToast(`Added ${shownSymbols.length} filtered stock${shownSymbols.length === 1 ? "" : "s"} to Bear`);
+    } else if (action === "replace-bull") {
+      next.Bull = [...new Set(shownSymbols)];
+      pushInfoToast(`Replaced Bull with ${next.Bull.length} filtered stock${next.Bull.length === 1 ? "" : "s"}`);
+    } else if (action === "replace-bear") {
+      next.Bear = [...new Set(shownSymbols)];
+      pushInfoToast(`Replaced Bear with ${next.Bear.length} filtered stock${next.Bear.length === 1 ? "" : "s"}`);
+    } else if (action === "clear-bull") {
+      next.Bull = [];
+      pushInfoToast("Cleared Bull watchlist");
+    } else if (action === "clear-bear") {
+      next.Bear = [];
+      pushInfoToast("Cleared Bear watchlist");
+    }
+    savePrefs({ custom_lists: next });
+    closeSaveMenu();
+    applyTabUI();
+    renderWatchlist();
+  };
+}
+
+function updateRowListMenuChecks() {
+  if (!rowMenuSym) return;
+  const lists = fixedLists();
+  $("rowListMenuTitle").textContent = rowMenuSym;
+  $("rlmBullChk").textContent = lists.Bull.includes(rowMenuSym) ? "✓" : "";
+  $("rlmBearChk").textContent = lists.Bear.includes(rowMenuSym) ? "✓" : "";
+}
+
+function openRowListMenu(sym, anchorEl) {
+  closeSaveMenu();
+  const menu = $("rowListMenu");
+  if (!menu || !anchorEl) return;
+  if (rowMenuSym === sym && !menu.hidden) {
+    closeRowListMenu();
     return;
   }
-  let target = $("customListSel").value || activeCustomName();
-  if (!target) {
-    target = "My Picks";
-    savePrefs({ active_list: "custom:" + target });
+  rowMenuSym = sym;
+  updateRowListMenuChecks();
+  menu.hidden = false;
+  const rect = anchorEl.getBoundingClientRect();
+  const mw = menu.offsetWidth || 152;
+  const mh = menu.offsetHeight || 104;
+  let left = rect.left;
+  let top = rect.bottom + 4;
+  if (left + mw > window.innerWidth - 8) left = window.innerWidth - mw - 8;
+  if (left < 8) left = 8;
+  if (top + mh > window.innerHeight - 8) top = Math.max(8, rect.top - mh - 4);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+if ($("rowListMenu")) {
+  $("rowListMenu").onclick = e => e.stopPropagation();
+}
+if ($("rlmBullBtn")) {
+  $("rlmBullBtn").onclick = () => {
+    if (!rowMenuSym) return;
+    toggleSymbolInFixedList("Bull", rowMenuSym);
+    updateRowListMenuChecks();
+    closeRowListMenu();
+  };
+}
+if ($("rlmBearBtn")) {
+  $("rlmBearBtn").onclick = () => {
+    if (!rowMenuSym) return;
+    toggleSymbolInFixedList("Bear", rowMenuSym);
+    updateRowListMenuChecks();
+    closeRowListMenu();
+  };
+}
+
+document.addEventListener("click", e => {
+  if (!e.target.closest("#saveMenuWrap") && !e.target.closest("#rowListMenu") && !e.target.closest("[data-star]")) {
+    closeAllWatchlistMenus();
   }
-  addSymbolToList(target, sym);
-  $("addStockInput").value = "";
-};
-$("addStockInput").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); $("addStockBtn").click(); } });
-
-$("saveFilteredBtn").onclick = () => {
-  if (!shownSymbols.length) return;
-  const name = ensureTargetListName();
-  const lists = { ...(prefs.custom_lists || {}) };
-  const merged = [...new Set([...(lists[name] || []), ...shownSymbols])];
-  lists[name] = merged;
-  $("saveListName").value = "";
-  savePrefs({ custom_lists: lists });
-  applyTabUI();
-  renderWatchlist();
-  pushInfoToast(`Saved ${shownSymbols.length} filtered stocks to "${name}"`);
-};
-
-$("clearAutoBtn").onclick = async () => {
-  try {
-    const r = await (await fetch("/api/auto/clear", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ symbols: shownSymbols }),
-    })).json();
-    if (r.ok && r.prefs) hydrateFromServerPrefs(r.prefs);
-    renderWatchlist();
-  } catch {}
-};
-
-$("restoreAutoBtn").onclick = async () => {
-  try {
-    const r = await (await fetch("/api/auto/restore", { method: "POST" })).json();
-    if (r.ok && r.prefs) hydrateFromServerPrefs(r.prefs);
-    renderWatchlist();
-  } catch {}
-};
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") closeAllWatchlistMenus();
+});
+document.querySelector(".wl-scroll")?.addEventListener("scroll", closeRowListMenu, { passive: true });
 
 // ---------- Watchlist Filtering & Column Sorting ----------
 const brkTag = v => (v === "up" ? '<span class="tag-sm up">▲</span>' : v === "down" ? '<span class="tag-sm down">▼</span>' : '<span class="tag-sm flat">–</span>');
@@ -638,16 +665,15 @@ function sortValue(r, key) {
 
 function filteredRows() {
   const q = $("searchInput").value.trim().toUpperCase();
-  const mode = prefs.active_list?.startsWith("custom:") ? "custom" : (prefs.active_list || "auto");
-  const customSet = mode === "custom" ? new Set((prefs.custom_lists || {})[activeCustomName()] || []) : null;
+  const mode = normalizeActiveList(prefs.active_list);
+  const lists = fixedLists();
+  const bullSet = new Set(lists.Bull);
+  const bearSet = new Set(lists.Bear);
   const fl = prefs.filters || {};
 
   let list = rows.filter(r => {
-    if (mode === "auto") {
-      if (!r.auto_matched || isAutoCleared(r)) return false;
-    } else if (mode === "custom") {
-      if (!customSet.has(r.symbol)) return false;
-    }
+    if (mode === "bull" && !bullSet.has(r.symbol)) return false;
+    if (mode === "bear" && !bearSet.has(r.symbol)) return false;
     if (q && !r.symbol.includes(q)) return false;
     if (fl.cb && fl.cb !== "all" && r.cb !== fl.cb) return false;
     if (fl.pd && fl.pd !== "all" && r.pd_break !== fl.pd) return false;
@@ -683,26 +709,26 @@ function renderSortHeaders() {
 }
 
 function renderWatchlist(flashSet = new Set()) {
-  const activeAuto = rows.filter(r => r.auto_matched && !isAutoCleared(r));
-  $("autoCount").textContent = activeAuto.length;
+  const lists = fixedLists();
+  const bullSet = new Set(lists.Bull);
+  const bearSet = new Set(lists.Bear);
   $("allCount").textContent = rows.length;
+  $("bullCount").textContent = lists.Bull.length;
+  $("bearCount").textContent = lists.Bear.length;
 
   const list = filteredRows();
   shownSymbols = list.map(r => r.symbol);
-  const mode = prefs.active_list?.startsWith("custom:") ? "custom" : (prefs.active_list || "auto");
+  const mode = normalizeActiveList(prefs.active_list);
   $("shownInfo").textContent = `${list.length}`;
   renderSortHeaders();
-
-  const curCustom = activeCustomName();
-  const customSet = curCustom ? new Set((prefs.custom_lists || {})[curCustom] || []) : new Set(Object.values(prefs.custom_lists || {}).flat());
 
   const tbody = $("wlBody");
   if (!list.length) {
     tbody.innerHTML = `<tr><td colspan="9" class="muted" style="text-align:center;padding:22px 8px">${
-      mode === "auto"
-        ? "No active CB matches (or cleared)."
-        : mode === "custom"
-          ? "This custom list is empty. Add a stock above or click ☆ on any row."
+      mode === "bull"
+        ? "Bull watchlist is empty. Filter stocks in All F&amp;O and click the save icon (or ☆ on a row)."
+        : mode === "bear"
+          ? "Bear watchlist is empty. Filter stocks in All F&amp;O and click the save icon (or ☆ on a row)."
           : "No symbols match current filters."
     }</td></tr>`;
     return;
@@ -717,9 +743,12 @@ function renderWatchlist(flashSet = new Set()) {
       : '<span class="muted">–</span>';
     const st = r.logic_status || "missed";
     const lgIcon = st === "worked" ? "✓" : st === "partial" ? "◐" : "✗";
-    const inList = customSet.has(r.symbol);
+    const inBull = bullSet.has(r.symbol);
+    const inBear = bearSet.has(r.symbol);
+    const starCls = inBull && inBear ? "in-both" : inBull ? "in-bull" : inBear ? "in-bear" : "";
+    const starTitle = inBull && inBear ? "In Bull & Bear (click to change)" : inBull ? "In Bull (click to change)" : inBear ? "In Bear (click to change)" : "Save to Bull or Bear";
     return `<tr data-s="${esc(r.symbol)}" class="${r.symbol === selectedSym ? "sel" : ""} ${flashSet.has(r.symbol) ? "new-flash" : ""}">
-      <td class="sym-cell"><button class="star-btn ${inList ? "in" : ""}" data-star="${esc(r.symbol)}" type="button" title="Toggle in custom watchlist">${inList ? "★" : "☆"}</button><span class="sym-name">${esc(r.symbol)}</span></td>
+      <td class="sym-cell"><button class="star-btn ${starCls}" data-star="${esc(r.symbol)}" type="button" title="${starTitle}" aria-haspopup="menu">${inBull || inBear ? "★" : "☆"}</button><span class="sym-name">${esc(r.symbol)}</span></td>
       <td class="num">${f2(r.ltp)}</td>
       <td class="num ${chgCls}">${pctStr(r.chg_pct)}</td>
       <td class="num ${p930Cls} desktop-col">${pctStr(r.post15_pct)}</td>
@@ -734,7 +763,7 @@ function renderWatchlist(flashSet = new Set()) {
   tbody.querySelectorAll("tr[data-s]").forEach(tr => {
     tr.onclick = e => {
       const star = e.target.closest("[data-star]");
-      if (star) { e.stopPropagation(); toggleSymbolInActiveOrFirstList(star.dataset.star); return; }
+      if (star) { e.stopPropagation(); openRowListMenu(star.dataset.star, star); return; }
       selectSymbol(tr.dataset.s, true, true);
     };
   });
@@ -881,12 +910,6 @@ function renderStatus(st) {
   $("modeMock").classList.toggle("active", st.mode === "mock");
 }
 
-function updateFnoDatalist() {
-  const dl = $("fnoDatalist");
-  if (dl.children.length === rows.length && rows.length > 0) return;
-  dl.innerHTML = rows.map(r => `<option value="${esc(r.symbol)}">`).join("");
-}
-
 let latestTopBull = [];
 let latestTopBear = [];
 
@@ -944,7 +967,6 @@ async function loadLiveReplayFrame(minute) {
     rows = (res.stocks || []).map(r => ({
       ...r,
       ltp: r.close,
-      auto_matched: !!r.cb,
       both_up: r.pd_break === "up" && r.first_break === "up",
       both_down: r.pd_break === "down" && r.first_break === "down",
     }));
@@ -1048,20 +1070,19 @@ async function pollWatchlist() {
     latestTopBull = res.top10_bull || res.top5_bull || [];
     latestTopBear = res.top10_bear || res.top5_bear || [];
     bySymbol = Object.fromEntries(rows.map(r => [r.symbol, r]));
-    updateFnoDatalist();
     renderStatus(res.state);
     if (typeof syncSandboxBadge === "function") syncSandboxBadge(res.state);
     renderLiveLeaders();
 
     const newFlashes = new Set();
-    const curAuto = rows.filter(r => r.auto_matched && !isAutoCleared(r));
-    if (!autoInitialized) {
-      curAuto.forEach(r => knownAuto.add(r.symbol));
-      autoInitialized = true;
+    const curCb = rows.filter(r => !!r.cb);
+    if (!cbInitialized) {
+      curCb.forEach(r => knownCb.add(r.symbol));
+      cbInitialized = true;
     } else {
-      const newlyAdded = curAuto.filter(r => !knownAuto.has(r.symbol));
+      const newlyAdded = curCb.filter(r => !knownCb.has(r.symbol));
       if (newlyAdded.length) {
-        newlyAdded.forEach(r => { knownAuto.add(r.symbol); newFlashes.add(r.symbol); });
+        newlyAdded.forEach(r => { knownCb.add(r.symbol); newFlashes.add(r.symbol); });
         triggerAlertsFor(newlyAdded);
       }
     }
@@ -1152,8 +1173,8 @@ function saveCbWindowInputs() {
   let e = $("cbEndSel").value;
   if (s > e) { s = "09:15"; $("cbStartSel").value = s; }
   savePrefs({ cb_start: s, cb_end: e });
-  autoInitialized = false;
-  knownAuto.clear();
+  cbInitialized = false;
+  knownCb.clear();
   $("alertSaveMsg").textContent = `CB window updated to ${s}–${e}.`;
   setTimeout(() => { $("alertSaveMsg").textContent = ""; }, 2200);
   pollWatchlist().then(() => { if (selectedSym) selectSymbol(selectedSym, false); });
@@ -1186,12 +1207,12 @@ function saveAlertInputs() {
 
 $("modeMock").onclick = async () => {
   const r = await (await fetch("/api/settings/mode", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "mock" }) })).json();
-  if (r.ok) { autoInitialized = false; knownAuto.clear(); lastCandleSync = null; await pollWatchlist(); $("setupModal").classList.remove("open"); }
+  if (r.ok) { cbInitialized = false; knownCb.clear(); lastCandleSync = null; await pollWatchlist(); $("setupModal").classList.remove("open"); }
 };
 $("modeUpstox").onclick = async () => {
   const r = await (await fetch("/api/settings/mode", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "upstox" }) })).json();
   if (!r.ok) { $("setupMsg").className = "setup-msg err"; $("setupMsg").textContent = r.error || "Save an Upstox token first."; return; }
-  autoInitialized = false; knownAuto.clear(); lastCandleSync = null; await pollWatchlist(); $("setupModal").classList.remove("open");
+  cbInitialized = false; knownCb.clear(); lastCandleSync = null; await pollWatchlist(); $("setupModal").classList.remove("open");
 };
 
 $("upstoxForm").onsubmit = async e => {
@@ -1212,7 +1233,7 @@ $("upstoxForm").onsubmit = async e => {
       msg.className = "setup-msg ok";
       msg.textContent = r.message || "Connected! Syncing F&O candles…";
       $("upstoxToken").value = "";
-      autoInitialized = false; knownAuto.clear(); lastCandleSync = null;
+      cbInitialized = false; knownCb.clear(); lastCandleSync = null;
       await pollWatchlist();
       setTimeout(() => $("setupModal").classList.remove("open"), 900);
     }
@@ -1228,7 +1249,7 @@ $("forgetTokenBtn").onclick = async () => {
   await fetch("/api/settings/forget", { method: "POST" });
   $("setupMsg").className = "setup-msg ok";
   $("setupMsg").textContent = "Saved token cleared. Switched to Demo / Mock Mode.";
-  autoInitialized = false; knownAuto.clear(); lastCandleSync = null;
+  cbInitialized = false; knownCb.clear(); lastCandleSync = null;
   await pollWatchlist();
 };
 
@@ -1246,7 +1267,7 @@ function applyPrefsToUI() {
   $("cbStartSel").value = cs;
   $("cbEndSel").value = ce;
   $("chartPrevSel").checked = prefs.chart_prev_session !== false;
-  $("cbSubLabel").textContent = `F&O Auto Watchlist · CB ${cs}–${ce}`;
+  $("cbSubLabel").textContent = `F&O Bull & Bear · CB ${cs}–${ce}`;
   if (typeof applyDockUI === "function") applyDockUI();
   syncLayerPills();
   applyFilterUI();

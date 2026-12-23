@@ -190,6 +190,9 @@ body.live-page.order-dock-collapsed .workspace {
 .eyebrow { font: 700 9.5px "JetBrains Mono", monospace; letter-spacing: 0.75px; color: var(--blue); }
 
 /* Watchlist */
+.wl-panel { overflow: visible; }
+.wl-panel > .panel-head { border-radius: 12px 12px 0 0; }
+.wl-panel > .wl-scroll { border-radius: 0 0 12px 12px; }
 .tab-group { display: flex; gap: 3px; min-width: 0; flex-wrap: nowrap; }
 .tab {
   border: 1px solid transparent;
@@ -205,6 +208,8 @@ body.live-page.order-dock-collapsed .workspace {
   white-space: nowrap;
 }
 .tab.active { background: var(--blue-bg); border-color: var(--blue); color: var(--ink); }
+.tab.tab-bull.active { background: var(--up-bg); border-color: var(--up); color: var(--up); }
+.tab.tab-bear.active { background: var(--down-bg); border-color: var(--down); color: var(--down); }
 .badge {
   font: 700 10px "JetBrains Mono", monospace;
   padding: 1px 6px;
@@ -221,11 +226,13 @@ body.live-page.order-dock-collapsed .workspace {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  position: relative;
+  z-index: 15;
 }
-.search-row, .custom-row, .save-bar {
+.search-row {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
 }
 .wl-controls input[type="search"],
@@ -240,15 +247,75 @@ body.live-page.order-dock-collapsed .workspace {
   color: var(--ink);
   font: 11.5px "JetBrains Mono", monospace;
 }
-.custom-bar {
+
+/* Click-only Dropdown Menus (Save Filtered & Row Bull/Bear) */
+.dropdown-wrap { position: relative; flex: none; }
+.save-icon-btn {
+  color: var(--blue);
+  background: var(--blue-bg);
+  border-color: rgba(37, 99, 235, 0.3);
+}
+.save-icon-btn:hover,
+.save-icon-btn[aria-expanded="true"] {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #fff;
+}
+.dropdown-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  z-index: 95;
+  min-width: 185px;
+  padding: 5px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 6px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel-2);
+  gap: 2px;
 }
+.row-list-menu {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: auto;
+  min-width: 148px;
+  z-index: 110;
+}
+.dm-head {
+  padding: 4px 8px 5px;
+  font: 700 10px "JetBrains Mono", monospace;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 2px;
+}
+.dm-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: 600 12px "Inter", sans-serif;
+  border-radius: 7px;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+.dm-item:hover { background: var(--panel-2); }
+.dm-item.bull { color: var(--up); }
+.dm-item.bear { color: var(--down); }
+.dm-item.danger { color: var(--down); font-size: 11.5px; }
+.dm-item:disabled { opacity: 0.45; cursor: not-allowed; }
+.dm-check { font: 700 12px "JetBrains Mono", monospace; }
+.dm-sep { height: 1px; background: var(--line); margin: 3px 4px; }
 
 .filters-grid {
   display: flex;
@@ -345,7 +412,10 @@ body.live-page.order-dock-collapsed .workspace {
   line-height: 1;
   flex: none;
 }
-.star-btn.in { color: var(--gold); }
+.star-btn.in,
+.star-btn.in-both { color: var(--gold); }
+.star-btn.in-bull { color: var(--up); }
+.star-btn.in-bear { color: var(--down); }
 .sym-name { overflow: hidden; text-overflow: ellipsis; font-weight: 700; }
 
 #wlTable tbody tr { cursor: pointer; transition: background 0.1s; }
@@ -1047,6 +1117,8 @@ html.dark .mobile-nav { background: rgba(9, 13, 20, 0.94); }
   #wlTable th { padding: 8px 3px; font-size: 9.5px; }
   #wlTable td { padding: 10px 3px; }
   .star-btn { font-size: 15px; padding: 2px 3px 2px 0; }
+  .save-icon-btn { width: 38px; height: 38px; }
+  .dropdown-menu { min-width: 195px; }
 
   /* Chart Mobile Optimization */
   .chart-head { padding: 8px 10px; gap: 6px; flex: none; }

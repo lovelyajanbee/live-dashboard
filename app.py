@@ -60,7 +60,7 @@ provider = MockProvider()
 candles: dict[str, list[list]] = {}     # sym -> [[t, o, h, l, c, v], ...]
 prev_hl: dict[str, dict] = {}           # sym -> {"for", "date", "high", "low", "close"}
 ltp: dict[str, float] = {}              # sym -> latest price
-auto_seen: dict[str, dict] = {}         # session_date -> {sym: first_detected_meta}
+FIXED_WATCHLISTS = ("Bull", "Bear")
 _pos_ltp_cache: dict[str, float] = {}   # instrument_token -> last fetched option LTP (backend-only)
 _pos_ltp_updated_at: str | None = None
 _OPT_CACHE: dict[str, tuple[float, str | None, dict]] = {}  # sym -> (mono_ts, sync_cycle, data)
@@ -206,7 +206,6 @@ def init_provider():
         candles = {}
         ltp = {}
         prev_hl = cached_pd
-        auto_seen.clear()
         _pos_ltp_cache.clear()
         _OPT_CACHE.clear()
         state.update(
@@ -446,7 +445,6 @@ def compute_symbol_metrics(sym: str, bars: list[list], p_hl: dict | None, live_p
             "pd_time": None, "first_time": None,
             "pd_at_cb": None, "first_at_cb": None,
             "aligned_at_cb": False, "aligned_live": False, "logic_status": "missed",
-            "auto_matched": False, "auto_detected_at": None,
             "chg_pct": None, "open_pct": None, "post10_pct": None,
             "post15_pct": None, "gradual_score": 0.0,
             "candles": 0,
@@ -456,27 +454,12 @@ def compute_symbol_metrics(sym: str, bars: list[list], p_hl: dict | None, live_p
     pd_break = res["pd_break"]
     first_break = res["first_break"]
 
-    # Track Auto Watchlist entry (after 10:00 AM condition met)
-    sess = str(datetime.fromtimestamp(bars[-1][0], IST).date())
-    day_bucket = auto_seen.setdefault(sess, {})
-    if cb_side:
-        if sym not in day_bucket:
-            day_bucket[sym] = {
-                "detected_at": datetime.now(IST).strftime("%H:%M:%S"),
-                "cb_time": res["cb_time"],
-                "cb_ts": res["cb_ts"],
-                "side": cb_side,
-            }
-    auto_meta = day_bucket.get(sym)
-
     return {
         **res,
         "ltp": res["close"],
         "both_up": pd_break == "up" and first_break == "up",
         "both_down": pd_break == "down" and first_break == "down",
         "aligned_live": bool(cb_side and pd_break == cb_side and first_break == cb_side),
-        "auto_matched": bool(cb_side),
-        "auto_detected_at": auto_meta["detected_at"] if auto_meta else None,
         "candles": res["bars"],
     }
 
@@ -606,6 +589,38 @@ def index():
     return send_from_directory(app.static_folder, "index.html")
 
 
+def _normalize_fixed_lists(raw_lists) -> dict[str, list[str]]:
+    src = raw_lists if isinstance(raw_lists, dict) else {}
+    out: dict[str, list[str]] = {"Bull": [], "Bear": []}
+    for name in FIXED_WATCHLISTS:
+        # Match case-insensitively on legacy saved keys without allowing new list names
+        vals = src.get(name)
+        if vals is None:
+            for k, v in src.items():
+                if str(k).strip().lower() == name.lower():
+                    vals = v
+                    break
+        seen: set[str] = set()
+        clean: list[str] = []
+        if isinstance(vals, list):
+            for s in vals:
+                sym = str(s or "").strip().upper()
+                if sym and sym not in seen:
+                    seen.add(sym)
+                    clean.append(sym)
+        out[name] = clean
+    return out
+
+
+def _normalize_active_list(val) -> str:
+    v = str(val or "").strip().lower()
+    if v in ("bull", "custom:bull"):
+        return "bull"
+    if v in ("bear", "custom:bear"):
+        return "bear"
+    return "all"
+
+
 DEFAULT_PREFS = {
     "theme": "light",
     "auto_refresh": True,
@@ -616,9 +631,9 @@ DEFAULT_PREFS = {
         "condition": "cb",
     },
     "layers": {"cb": True, "pd": True, "f15": True, "vwap": True, "ema": False, "vol": True},
-    "active_list": "auto",
+    "active_list": "all",
     "filters": {"cb": "all", "pd": "all", "f15": "all", "aligned": False},
-    "sort_key": "cb_time",
+    "sort_key": "cb_sort",
     "sort_dir": -1,
     "top_n": 5,
     "eod_expanded": True,
@@ -627,8 +642,7 @@ DEFAULT_PREFS = {
     "cb_start": "09:15",
     "cb_end": "10:00",
     "chart_prev_session": True,
-    "custom_lists": {},
-    "cleared_auto": {"date": "", "items": {}},
+    "custom_lists": {"Bull": [], "Bear": []},
 }
 
 
@@ -649,33 +663,34 @@ def get_prefs() -> dict:
         "alerts": {**DEFAULT_PREFS["alerts"], **(raw.get("alerts") or {})},
         "layers": {**DEFAULT_PREFS["layers"], **(raw.get("layers") or {})},
         "filters": {**DEFAULT_PREFS["filters"], **(raw.get("filters") or {})},
-        "custom_lists": dict(raw.get("custom_lists") or {}),
-        "cleared_auto": dict(raw.get("cleared_auto") or {"date": "", "items": {}}),
+        "custom_lists": _normalize_fixed_lists(raw.get("custom_lists")),
+        "active_list": _normalize_active_list(raw.get("active_list")),
     }
+    merged.pop("cleared_auto", None)
     merged["top_n"] = 10 if merged.get("top_n") == 10 else 5
     return merged
 
 
 def update_prefs(patch: dict) -> dict:
     cur = get_prefs()
-    cb_changed = False
     for k, v in patch.items():
         if k in ("alerts", "layers", "filters") and isinstance(v, dict):
             cur[k] = {**cur.get(k, {}), **v}
         elif k in ("cb_start", "cb_end"):
             parsed = HE.parse_hhmm(v, (9, 15) if k == "cb_start" else (10, 0))
-            norm = HE.fmt_hhmm(parsed)
-            if cur.get(k) != norm:
-                cb_changed = True
-            cur[k] = norm
+            cur[k] = HE.fmt_hhmm(parsed)
+        elif k == "custom_lists" and isinstance(v, dict):
+            cur["custom_lists"] = _normalize_fixed_lists(v)
+        elif k == "active_list":
+            cur["active_list"] = _normalize_active_list(v)
         elif k in DEFAULT_PREFS:
             cur[k] = v
     s, e = HE.parse_hhmm(cur.get("cb_start"), (9, 15)), HE.parse_hhmm(cur.get("cb_end"), (10, 0))
     if s > e:
         cur["cb_start"] = "09:15"
-    if cb_changed:
-        with lock:
-            auto_seen.clear()
+    cur["custom_lists"] = _normalize_fixed_lists(cur.get("custom_lists"))
+    cur["active_list"] = _normalize_active_list(cur.get("active_list"))
+    cur.pop("cleared_auto", None)
     cur["top_n"] = 10 if cur.get("top_n") == 10 else 5
     save_settings({"prefs": cur})
     return cur
@@ -697,35 +712,6 @@ def api_save_prefs():
         return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     body = request.get_json(silent=True) or {}
     return jsonify({"ok": True, "prefs": update_prefs(body)})
-
-
-@app.post("/api/auto/clear")
-def api_auto_clear():
-    if not _can_write():
-        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
-    body = request.get_json(silent=True) or {}
-    today = str(datetime.now(IST).date())
-    prefs = get_prefs()
-    cleared = prefs.get("cleared_auto") or {}
-    items = dict(cleared.get("items") or {}) if cleared.get("date") == today else {}
-    cb_start, cb_end = _cb_window_from_prefs(prefs)
-    with lock:
-        for s in symbols:
-            bars = candles.get(s) or []
-            res = HE.analyze_bars(s, bars, None, require_closed_cb=True, cb_start=cb_start, cb_end=cb_end)
-            if res and res.get("cb_ts"):
-                if not body.get("symbols") or s in body["symbols"]:
-                    items[s] = res["cb_ts"]
-    saved = update_prefs({"cleared_auto": {"date": today, "items": items}})
-    return jsonify({"ok": True, "prefs": saved})
-
-
-@app.post("/api/auto/restore")
-def api_auto_restore():
-    if not _can_write():
-        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
-    saved = update_prefs({"cleared_auto": {"date": "", "items": {}}})
-    return jsonify({"ok": True, "prefs": saved})
 
 
 @app.post("/api/settings/upstox")
@@ -1174,12 +1160,9 @@ def api_watchlist():
             live_px = ltp.get(s)
             rows.append(compute_symbol_metrics(s, bars, p_hl, live_px, cb_start, cb_end))
     st_snap = _state_for_request()
-    auto_list = [r for r in rows if r["auto_matched"]]
-    auto_list.sort(key=lambda r: (r["cb_ts"] or 0, abs(r.get("post15_pct") or r.get("post10_pct") or 0)), reverse=True)
     top10_bull, top10_bear = HE.rank_gradual_leaders(rows, limit=10)
     return jsonify({
         "rows": rows,
-        "auto_count": len(auto_list),
         "top5_bull": top10_bull[:5],
         "top5_bear": top10_bear[:5],
         "top10_bull": top10_bull,

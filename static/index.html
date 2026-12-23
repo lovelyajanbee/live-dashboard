@@ -19,7 +19,7 @@
   <header class="topbar">
     <div class="brand">
       <h1>LIVE DASHBOARD</h1>
-      <span class="sub desktop-only" id="cbSubLabel">F&amp;O Auto Watchlist · CB 09:15–10:00</span>
+      <span class="sub desktop-only" id="cbSubLabel">F&amp;O Bull &amp; Bear · CB 09:15–10:00</span>
       <nav class="nav-links desktop-only" aria-label="Primary">
         <a class="nav-pill active" href="/">Live</a>
         <a class="nav-pill" href="/history">History</a>
@@ -76,35 +76,37 @@
     <aside class="panel wl-panel" id="wlPanel" data-view="watchlist">
       <div class="panel-head">
         <div class="tab-group" role="tablist">
-          <button class="tab active" id="tabAuto" type="button">Auto <span class="badge" id="autoCount">0</span></button>
-          <button class="tab" id="tabAll" type="button">All F&amp;O <span class="badge" id="allCount">0</span></button>
-          <button class="tab" id="tabCustom" type="button">Lists <span class="badge" id="customCount">0</span></button>
+          <button class="tab active" id="tabAll" type="button">All F&amp;O <span class="badge" id="allCount">0</span></button>
+          <button class="tab tab-bull" id="tabBull" type="button">▲ Bull <span class="badge" id="bullCount">0</span></button>
+          <button class="tab tab-bear" id="tabBear" type="button">▼ Bear <span class="badge" id="bearCount">0</span></button>
         </div>
         <button class="icon-btn desktop-only" id="wlCollapse" type="button" title="Collapse / expand watchlist">◀</button>
       </div>
 
       <div class="wl-controls">
-        <!-- Search & Auto Watchlist Clear/Restore -->
+        <!-- Search & Click-only Save Filtered Watchlist Icon Dropdown -->
         <div class="search-row">
           <input id="searchInput" type="search" placeholder="Search symbol…">
-          <button class="btn-xs" id="clearAutoBtn" type="button" title="Clear current Auto Watchlist entries">Clear</button>
-          <button class="btn-xs" id="restoreAutoBtn" type="button" title="Restore cleared Auto Watchlist entries" hidden>Restore</button>
-        </div>
-
-        <!-- Custom Watchlist Management -->
-        <div class="custom-bar" id="customBar" hidden>
-          <div class="custom-row">
-            <select id="customListSel" title="Choose custom watchlist"></select>
-            <button class="btn-xs danger" id="delListBtn" type="button" title="Delete selected list">Delete</button>
-          </div>
-          <div class="custom-row">
-            <input id="newListName" type="text" placeholder="New list name…">
-            <button class="btn-xs primary" id="createListBtn" type="button">+ Create</button>
-          </div>
-          <div class="custom-row">
-            <input id="addStockInput" type="text" list="fnoDatalist" placeholder="Add symbol (e.g. RELIANCE)…">
-            <datalist id="fnoDatalist"></datalist>
-            <button class="btn-xs" id="addStockBtn" type="button">+ Add</button>
+          <span class="shown-count" id="shownInfo" title="Filtered stocks shown">0</span>
+          <div class="dropdown-wrap" id="saveMenuWrap">
+            <button class="icon-btn save-icon-btn" id="saveMenuBtn" type="button" title="Save filtered stocks to Bull or Bear watchlist" aria-haspopup="menu" aria-expanded="false" aria-label="Save filtered stocks to watchlist">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
+                <line x1="12" y1="7" x2="12" y2="13"/>
+                <line x1="9" y1="10" x2="15" y2="10"/>
+              </svg>
+            </button>
+            <div class="dropdown-menu" id="saveMenu" role="menu" hidden>
+              <div class="dm-head" id="saveMenuTitle">Save 0 filtered stocks</div>
+              <button class="dm-item bull" data-save-action="add-bull" type="button" role="menuitem"><span>▲ Add to Bull</span></button>
+              <button class="dm-item bear" data-save-action="add-bear" type="button" role="menuitem"><span>▼ Add to Bear</span></button>
+              <div class="dm-sep"></div>
+              <button class="dm-item bull" data-save-action="replace-bull" type="button" role="menuitem"><span>▲ Replace Bull</span></button>
+              <button class="dm-item bear" data-save-action="replace-bear" type="button" role="menuitem"><span>▼ Replace Bear</span></button>
+              <div class="dm-sep"></div>
+              <button class="dm-item danger" data-save-action="clear-bull" type="button" role="menuitem"><span>Clear Bull List</span></button>
+              <button class="dm-item danger" data-save-action="clear-bear" type="button" role="menuitem"><span>Clear Bear List</span></button>
+            </div>
           </div>
         </div>
 
@@ -135,13 +137,6 @@
             </label>
             <button class="btn-xs" id="resetFiltersBtn" type="button" title="Reset all filters">✕</button>
           </div>
-        </div>
-
-        <!-- Quick Save Filtered Stocks (hidden on mobile to save space) -->
-        <div class="save-bar desktop-only">
-          <input id="saveListName" type="text" placeholder="Save filtered to list…">
-          <button class="btn-xs" id="saveFilteredBtn" type="button" title="Save currently shown stocks into list without confirmation">Save Filtered</button>
-          <span class="shown-count" id="shownInfo">0</span>
         </div>
       </div>
 
@@ -386,6 +381,13 @@
 
   <div id="toastContainer" class="toast-container"></div>
 
+  <!-- Click-only Row Watchlist Menu (Bull / Bear) -->
+  <div class="dropdown-menu row-list-menu" id="rowListMenu" role="menu" hidden>
+    <div class="dm-head" id="rowListMenuTitle">Watchlist</div>
+    <button class="dm-item bull" id="rlmBullBtn" type="button" role="menuitem"><span>▲ Bull</span><span class="dm-check" id="rlmBullChk"></span></button>
+    <button class="dm-item bear" id="rlmBearBtn" type="button" role="menuitem"><span>▼ Bear</span><span class="dm-check" id="rlmBearChk"></span></button>
+  </div>
+
   <!-- Unified Setup Modal: Upstox Token + Alert Settings -->
   <div id="setupModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="setupTitle">
     <div class="modal-box">
@@ -473,8 +475,8 @@
 
           <label class="setting-row">
             <div>
-              <strong>Enable Auto Watchlist Alerts</strong>
-              <small>Show toast popups when a stock enters Auto Watchlist after CB end</small>
+              <strong>Enable CB Breakout Alerts</strong>
+              <small>Show toast popups when a stock triggers a new CB breakout after CB end</small>
             </div>
             <input type="checkbox" id="alEnabled">
           </label>
