@@ -46,7 +46,7 @@ function applyThemeUI() {
 }
 $("themeBtn").onclick = () => {
   document.documentElement.classList.toggle("dark");
-  jset("ld-theme", isDark() ? "dark" : "light");
+  try { localStorage.setItem("ld-theme", isDark() ? "dark" : "light"); } catch {}
   applyThemeUI();
 };
 
@@ -399,11 +399,20 @@ $("syncYahooBtn").onclick = async () => {
   btn.disabled = true;
   btn.textContent = "Syncing…";
   try {
-    const res = await (await fetch("/api/history/sync", {
+    const resp = await fetch("/api/history/sync", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ days: 10 }),
-    })).json();
+    });
+    const res = await resp.json().catch(() => null);
+    if (!resp.ok || !res || res.ok === false) {
+      $("histSummaryPill").textContent = res?.error || `Sync failed (HTTP ${resp.status})`;
+      return;
+    }
+    if (res.skipped === "already_syncing") {
+      $("histSummaryPill").textContent = "History sync already running…";
+      return;
+    }
     await bootHistory();
     $("histSummaryPill").textContent = `Synced (${res.source || "ok"}): ${(res.days || []).length} days`;
   } finally {

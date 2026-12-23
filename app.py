@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from flask import Flask, jsonify, redirect, request, send_from_directory, session
+from flask import Flask, has_request_context, jsonify, redirect, request, send_from_directory, session
 
 import history_engine as HE
 from providers import (
@@ -61,6 +61,8 @@ candles: dict[str, list[list]] = {}     # sym -> [[t, o, h, l, c, v], ...]
 prev_hl: dict[str, dict] = {}           # sym -> {"for", "date", "high", "low", "close"}
 ltp: dict[str, float] = {}              # sym -> latest price
 auto_seen: dict[str, dict] = {}         # session_date -> {sym: first_detected_meta}
+FIXED_WATCHLISTS = ("Bull", "Bear")
+history_sync_lock = threading.Lock()
 
 state = {
     "mode": "mock",
@@ -125,8 +127,30 @@ def _resolve_config():
 
 
 def _sandbox_token() -> str:
+    if has_request_context():
+        if session.get("sandbox_cleared") is True:
+            return ""
+        tok = (session.get("sandbox_token") or "").strip()
+        if tok:
+            return tok
     s = load_settings()
-    return (s.get("upstox_sandbox_token") or os.environ.get("UPSTOX_SANDBOX_TOKEN") or "").strip()
+    return (os.environ.get("UPSTOX_SANDBOX_TOKEN") or s.get("upstox_sandbox_token") or "").strip()
+
+
+def _state_for_request() -> dict:
+    with lock:
+        snap = dict(state)
+    tok = _sandbox_token()
+    snap["has_sandbox_token"] = bool(tok)
+    if has_request_context() and (session.get("sandbox_token") or "").strip():
+        snap["sandbox_storage"] = "browser_cookie"
+    elif has_request_context() and session.get("sandbox_cleared") is True:
+        snap["sandbox_storage"] = "none"
+    elif tok:
+        snap["sandbox_storage"] = "server_env" if os.environ.get("UPSTOX_SANDBOX_TOKEN") else "settings"
+    else:
+        snap["sandbox_storage"] = "none"
+    return snap
 
 
 def init_provider():
@@ -308,6 +332,7 @@ def background_loop():
     while True:
         now = datetime.now(IST)
         nxt = now.replace(second=5, microsecond=0, minute=now.minute - now.minute % 5) + timedelta(minutes=5)
+        state["next_sync_at"] = nxt.isoformat(timespec="seconds")
         wait_secs = max(1.0, (nxt - now).total_seconds())
         if wake_event.wait(wait_secs):
             wake_event.clear()
@@ -346,6 +371,7 @@ def compute_symbol_metrics(sym: str, bars: list[list], p_hl: dict | None, live_p
             "pd_at_cb": None, "first_at_cb": None,
             "aligned_at_cb": False, "aligned_live": False, "logic_status": "missed",
             "auto_matched": False, "auto_detected_at": None,
+            "last_bar_ts": None, "cb_in_last_candle": False,
             "chg_pct": None, "open_pct": None, "post10_pct": None,
             "post15_pct": None, "gradual_score": 0.0,
             "candles": 0,
@@ -367,6 +393,11 @@ def compute_symbol_metrics(sym: str, bars: list[list], p_hl: dict | None, live_p
                 "side": cb_side,
             }
     auto_meta = day_bucket.get(sym)
+    now_ts = time.time()
+    closed_bars = [b for b in bars if now_ts >= b[0] + CANDLE_SECS]
+    last_closed_ts = closed_bars[-1][0] if closed_bars else (bars[-1][0] if bars else None)
+    cb_ts = res.get("cb_ts")
+    cb_in_last_candle = bool(cb_ts is not None and last_closed_ts is not None and cb_ts == last_closed_ts)
 
     return {
         **res,
@@ -376,6 +407,8 @@ def compute_symbol_metrics(sym: str, bars: list[list], p_hl: dict | None, live_p
         "aligned_live": bool(cb_side and pd_break == cb_side and first_break == cb_side),
         "auto_matched": bool(cb_side),
         "auto_detected_at": auto_meta["detected_at"] if auto_meta else None,
+        "last_bar_ts": last_closed_ts,
+        "cb_in_last_candle": cb_in_last_candle,
         "candles": res["bars"],
     }
 
@@ -404,6 +437,7 @@ app = Flask(__name__, static_folder=str(HERE / "static"), static_url_path="")
 app.secret_key = _app_secret_key()
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 
 
 def _dashboard_password() -> str:
@@ -504,28 +538,59 @@ def index():
     return send_from_directory(app.static_folder, "index.html")
 
 
+def _normalize_fixed_lists(raw_lists) -> dict[str, list[str]]:
+    src = raw_lists if isinstance(raw_lists, dict) else {}
+    out: dict[str, list[str]] = {"Bull": [], "Bear": []}
+    for name in FIXED_WATCHLISTS:
+        vals = src.get(name)
+        if vals is None:
+            for k, v in src.items():
+                if str(k).strip().lower() == name.lower():
+                    vals = v
+                    break
+        seen: set[str] = set()
+        clean: list[str] = []
+        if isinstance(vals, list):
+            for s in vals:
+                sym = str(s or "").strip().upper()
+                if sym and sym not in seen:
+                    seen.add(sym)
+                    clean.append(sym)
+        out[name] = clean
+    return out
+
+
+def _normalize_active_list(val) -> str:
+    v = str(val or "").strip().lower()
+    if v in ("bull", "custom:bull"):
+        return "bull"
+    if v in ("bear", "custom:bear"):
+        return "bear"
+    return "all"
+
+
 DEFAULT_PREFS = {
-    "theme": "dark",
+    "theme": "light",
     "auto_refresh": True,
     "alerts": {
-        "enabled": True,
-        "sound": True,
+        "enabled": False,
+        "sound": False,
         "desktop": False,
-        "condition": "cb",
+        "condition": "aligned_last",
     },
     "layers": {"cb": True, "pd": True, "f15": True, "vwap": True, "ema": False, "vol": True},
-    "active_list": "auto",
+    "active_list": "all",
     "filters": {"cb": "all", "pd": "all", "f15": "all", "aligned": False},
-    "sort_key": "cb_time",
+    "sort_key": "cb_sort",
     "sort_dir": -1,
     "top_n": 5,
     "eod_expanded": True,
     "order_dock_open": True,
-    "pos_refresh_sec": 3,
+    "pos_refresh_sec": 30,
     "cb_start": "09:15",
     "cb_end": "10:00",
     "chart_prev_session": True,
-    "custom_lists": {},
+    "custom_lists": {"Bull": [], "Bear": []},
     "cleared_auto": {"date": "", "items": {}},
 }
 
@@ -547,7 +612,8 @@ def get_prefs() -> dict:
         "alerts": {**DEFAULT_PREFS["alerts"], **(raw.get("alerts") or {})},
         "layers": {**DEFAULT_PREFS["layers"], **(raw.get("layers") or {})},
         "filters": {**DEFAULT_PREFS["filters"], **(raw.get("filters") or {})},
-        "custom_lists": dict(raw.get("custom_lists") or {}),
+        "custom_lists": _normalize_fixed_lists(raw.get("custom_lists")),
+        "active_list": _normalize_active_list(raw.get("active_list")),
         "cleared_auto": dict(raw.get("cleared_auto") or {"date": "", "items": {}}),
     }
     merged["top_n"] = 10 if merged.get("top_n") == 10 else 5
@@ -560,6 +626,10 @@ def update_prefs(patch: dict) -> dict:
     for k, v in patch.items():
         if k in ("alerts", "layers", "filters") and isinstance(v, dict):
             cur[k] = {**cur.get(k, {}), **v}
+        elif k == "custom_lists":
+            cur["custom_lists"] = _normalize_fixed_lists(v)
+        elif k == "active_list":
+            cur["active_list"] = _normalize_active_list(v)
         elif k in ("cb_start", "cb_end"):
             parsed = HE.parse_hhmm(v, (9, 15) if k == "cb_start" else (10, 0))
             norm = HE.fmt_hhmm(parsed)
@@ -581,8 +651,7 @@ def update_prefs(patch: dict) -> dict:
 
 @app.get("/api/status")
 def api_status():
-    with lock:
-        return jsonify({**state, "prefs": get_prefs(), "now": datetime.now(IST).isoformat(timespec="seconds")})
+    return jsonify({**_state_for_request(), "prefs": get_prefs(), "now": datetime.now(IST).isoformat(timespec="seconds")})
 
 
 @app.get("/api/prefs")
@@ -675,20 +744,27 @@ def api_save_sandbox():
     if not _can_write():
         return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     body = request.get_json(silent=True) or {}
+    session.permanent = True
     if body.get("forget"):
-        token = ""
+        session.pop("sandbox_token", None)
+        session["sandbox_cleared"] = True
+        msg = "Sandbox token cleared from this browser cookie."
     else:
         token = (body.get("token") or "").strip()
         if not token:
             return jsonify({"ok": False, "error": "Sandbox token cannot be empty."}), 400
-    save_settings({"upstox_sandbox_token": token})
-    with lock:
-        state["has_sandbox_token"] = bool(token)
+        if len(token) > 3000:
+            return jsonify({"ok": False, "error": "Sandbox token is too large for a browser cookie."}), 400
+        session["sandbox_token"] = token
+        session.pop("sandbox_cleared", None)
+        msg = "Sandbox token saved in this browser's cookie (orders target api-sandbox.upstox.com)."
+    st = _state_for_request()
     return jsonify({
         "ok": True,
-        "has_sandbox_token": bool(token),
-        "message": "Sandbox token saved (orders target api-sandbox.upstox.com)." if token else "Sandbox token cleared.",
-        "state": dict(state),
+        "has_sandbox_token": st["has_sandbox_token"],
+        "sandbox_storage": st["sandbox_storage"],
+        "message": msg,
+        "state": st,
     })
 
 
@@ -1087,7 +1163,7 @@ def api_watchlist():
         "top5_bear": top10_bear[:5],
         "top10_bull": top10_bull,
         "top10_bear": top10_bear,
-        "state": dict(state),
+        "state": _state_for_request(),
         "prefs": prefs,
         "now": datetime.now(IST).isoformat(timespec="seconds"),
     })
@@ -1143,7 +1219,13 @@ def api_history_dates():
         with lock:
             cur_syms = list(symbols)
         dates = HE.seed_mock_history(cur_syms, num_days=7)
-    return jsonify({"dates": dates, "today": str(datetime.now(IST).date()), "mode": state["mode"], "prefs": get_prefs()})
+    return jsonify({
+        "dates": dates,
+        "has_data": bool(dates),
+        "today": str(datetime.now(IST).date()),
+        "mode": state["mode"],
+        "prefs": get_prefs(),
+    })
 
 
 @app.get("/api/history/eod")
@@ -1197,20 +1279,26 @@ def api_history_candles():
 
 @app.post("/api/history/sync")
 def api_history_sync():
-    if not _can_write():
-        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
-    body = request.get_json(silent=True) or {}
-    days = int(body.get("days", 10))
-    source = body.get("source", "auto")
-    with lock:
-        cur_syms = list(symbols)
-        cur_prov = provider
-        cur_keys = dict(keys)
-    res = HE.sync_history(cur_syms, cur_prov, cur_keys, days=days, source=source)
-    if body.get("force"):
-        for d in res.get("days", []):
-            HE.compute_day_once(d, force=True)
-    return jsonify(res)
+    if _dashboard_password() and not _is_authed():
+        return jsonify({"ok": False, "error": "Authentication required"}), 401
+    if not history_sync_lock.acquire(blocking=False):
+        return jsonify({"ok": True, "skipped": "already_syncing", "days": HE.list_dates()})
+    try:
+        body = request.get_json(silent=True) or {}
+        days = max(1, min(30, int(body.get("days", 10))))
+        source = body.get("source", "auto")
+        with lock:
+            cur_syms = list(symbols)
+            cur_prov = provider
+            cur_keys = dict(keys)
+        res = HE.sync_history(cur_syms, cur_prov, cur_keys, days=days, source=source)
+        if body.get("force"):
+            for d in res.get("days", []):
+                HE.compute_day_once(d, force=True)
+        res.setdefault("failed", 0)
+        return jsonify(res)
+    finally:
+        history_sync_lock.release()
 
 
 _bg_lock = threading.Lock()

@@ -548,6 +548,10 @@ def list_dates() -> list[str]:
         rows = con.execute(
             "SELECT day FROM bars_5m GROUP BY day HAVING COUNT(DISTINCT symbol) >= 20 ORDER BY day DESC"
         ).fetchall()
+        if not rows:
+            rows = con.execute(
+                "SELECT day FROM bars_5m GROUP BY day HAVING COUNT(DISTINCT symbol) >= 1 ORDER BY day DESC"
+            ).fetchall()
     return [r["day"] for r in rows]
 
 
