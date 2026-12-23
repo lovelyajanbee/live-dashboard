@@ -1,4 +1,5 @@
 """Live F&O Stock Dashboard: Upstox live data, after-10:00 AM Auto Watchlist, CB/PD/15m chart overlays."""
+import hashlib
 import hmac
 import json
 import os
@@ -511,10 +512,18 @@ def compute_symbol_metrics(sym: str, bars: list[list], p_hl: dict | None, live_p
 
 
 # ---------- Flask App & Auth (Localhost-safe + Cloud Password Gate) ----------
+def _dashboard_password() -> str:
+    return (os.environ.get("DASHBOARD_PASSWORD") or "").strip()
+
+
 def _app_secret_key() -> str:
     env_sec = (os.environ.get("SECRET_KEY") or "").strip()
     if env_sec:
         return env_sec
+    pwd = _dashboard_password()
+    if pwd:
+        # Deterministic across all Vercel serverless instances when SECRET_KEY env var is unset
+        return hashlib.sha256(f"live-dash-secret:{pwd}".encode()).hexdigest()
     sec_file = DATA / ".flask_secret"
     try:
         if sec_file.exists():
@@ -534,11 +543,13 @@ app = Flask(__name__, static_folder=str(HERE / "static"), static_url_path="")
 app.secret_key = _app_secret_key()
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_PATH"] = "/"
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 
 
-def _dashboard_password() -> str:
-    return (os.environ.get("DASHBOARD_PASSWORD") or "").strip()
+def _auth_cookie_token(pwd: str) -> str:
+    sec = ((os.environ.get("SECRET_KEY") or "").strip() or hashlib.sha256(f"live-dash-secret:{pwd}".encode()).hexdigest()).encode()
+    return hmac.new(sec, f"ld-authed:{pwd}".encode(), hashlib.sha256).hexdigest()
 
 
 def _is_local_request() -> bool:
@@ -551,6 +562,9 @@ def _is_authed() -> bool:
     if not pwd:
         return _is_local_request()
     if session.get("authed") is True:
+        return True
+    ck = (request.cookies.get("ld_auth") or "").strip()
+    if ck and hmac.compare_digest(ck, _auth_cookie_token(pwd)):
         return True
     auth = (request.headers.get("Authorization") or "").strip()
     if auth.lower().startswith("bearer "):
@@ -567,7 +581,7 @@ def _can_write() -> bool:
 
 @app.before_request
 def _require_cloud_auth():
-    if request.path in ("/healthz", "/login", "/logout"):
+    if request.path in ("/healthz", "/login", "/logout", "/style.css", "/indicators.js"):
         return None
     if not _dashboard_password():
         return None
@@ -612,14 +626,27 @@ def healthz():
 
 @app.route("/login", methods=["GET", "POST"])
 def login_page():
-    if not _dashboard_password():
+    pwd = _dashboard_password()
+    if not pwd:
+        return redirect("/")
+    if _is_authed():
         return redirect("/")
     err_html = ""
     if request.method == "POST":
         pw = (request.form.get("password") or "").strip()
-        if pw and hmac.compare_digest(pw, _dashboard_password()):
+        if pw and hmac.compare_digest(pw, pwd):
+            session.permanent = True
             session["authed"] = True
-            return redirect("/")
+            resp = redirect("/")
+            resp.set_cookie(
+                "ld_auth",
+                _auth_cookie_token(pwd),
+                max_age=30 * 86400,
+                httponly=True,
+                samesite="Lax",
+                path="/",
+            )
+            return resp
         err_html = '<div class="err">Incorrect password.</div>'
     return _LOGIN_HTML.replace("__ERR__", err_html)
 
@@ -627,7 +654,9 @@ def login_page():
 @app.route("/logout", methods=["GET", "POST"])
 def logout_page():
     session.clear()
-    return redirect("/login" if _dashboard_password() else "/")
+    resp = redirect("/login" if _dashboard_password() else "/")
+    resp.delete_cookie("ld_auth", path="/")
+    return resp
 
 
 @app.get("/")
