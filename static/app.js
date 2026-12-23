@@ -913,13 +913,27 @@ function triggerAlertsFor(newRows) {
 // ---------- Data Polling (Backend Cache Only) ----------
 let nextSyncAtMs = 0;
 
+function syncFetchSwitchUI(enabled) {
+  const on = enabled !== false;
+  const btn = $("fetchSwitchBtn");
+  if (btn) {
+    btn.classList.toggle("on", on);
+    btn.classList.toggle("off", !on);
+    btn.setAttribute("aria-pressed", String(on));
+  }
+  if ($("fetchSwitchTxt")) $("fetchSwitchTxt").textContent = on ? "Fetch ON" : "Fetch OFF";
+  if ($("fetchEnabledChk")) $("fetchEnabledChk").checked = on;
+}
+
 function renderStatus(st) {
   if (!st) return;
   const isUpstox = st.mode === "upstox";
+  const fetchOn = st.fetch_enabled !== false;
+  syncFetchSwitchUI(fetchOn);
   const hasErr = !!(st.token_error || st.last_error);
-  $("statusDot").className = "dot " + (hasErr ? "err" : isUpstox ? "live" : "");
+  $("statusDot").className = "dot " + (hasErr ? "err" : (isUpstox && !fetchOn) ? "paused" : isUpstox ? "live" : "");
   $("statusText").textContent = isUpstox
-    ? (st.token_error ? "Upstox Token Error" : `Upstox · ${st.symbols_count} F&O`)
+    ? (st.token_error ? "Upstox Token Error" : !fetchOn ? `Upstox OFF · ${st.symbols_count} F&O` : `Upstox · ${st.symbols_count} F&O`)
     : `Demo · ${st.symbols_count} F&O`;
   const cTime = st.last_candle_sync ? st.last_candle_sync.slice(11, 16) : "–";
   const nTime = st.next_sync_at ? st.next_sync_at.slice(11, 16) : "–";
@@ -930,7 +944,9 @@ function renderStatus(st) {
   const mktTag = st.market_open ? "" : " (Closed)";
   $("syncMeta").textContent = st.syncing
     ? "Backend syncing…"
-    : `5m ${cTime} → ${nTime}${mktTag} · PD ${st.pd_loaded}/${st.pd_total}`;
+    : (isUpstox && !fetchOn)
+      ? `Fetching OFF · ${st.candles_loaded || 0} cached · PD ${st.pd_loaded}/${st.pd_total}`
+      : `5m ${cTime} → ${nTime}${mktTag} · PD ${st.pd_loaded}/${st.pd_total}`;
   $("modeUpstox").classList.toggle("active", st.mode === "upstox");
   $("modeMock").classList.toggle("active", st.mode === "mock");
 }
@@ -1212,6 +1228,7 @@ async function pollWatchlist() {
     if (
       res.state?.serverless &&
       res.state?.mode === "upstox" &&
+      res.state?.fetch_enabled !== false &&
       !res.state?.token_error &&
       (res.state?.candles_loaded || 0) === 0 &&
       !autoBatchStarted &&
@@ -1242,6 +1259,10 @@ async function triggerBackendManualSync(btnEl, defaultLbl, silentAuto = false) {
       const r = await resp.json().catch(() => null);
       if (!resp.ok || (r && r.ok === false)) {
         pushInfoToast(r?.error || `Sync rejected (HTTP ${resp.status})`);
+        break;
+      }
+      if (r?.skipped === "fetch_paused") {
+        if (!silentAuto) pushInfoToast("Backend Upstox fetching is OFF. Turn Fetch ON to sync.");
         break;
       }
       if (r?.skipped === "already_syncing") {
@@ -1284,6 +1305,51 @@ if ($("refreshBtn")) $("refreshBtn").onclick = () => triggerBackendManualSync($(
 if ($("modalSyncBtn")) $("modalSyncBtn").onclick = () => triggerBackendManualSync($("modalSyncBtn"), "⟳ Sync Now");
 
 $("autoRefresh").onchange = () => savePrefs({ auto_refresh: $("autoRefresh").checked });
+
+async function setBackendFetchEnabled(enabled) {
+  const target = !!enabled;
+  if ($("fetchSwitchBtn")) $("fetchSwitchBtn").disabled = true;
+  if ($("fetchEnabledChk")) $("fetchEnabledChk").disabled = true;
+  try {
+    const resp = await fetch("/api/settings/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: target }),
+    });
+    const r = await resp.json().catch(() => null);
+    if (!resp.ok || !r?.ok) {
+      pushInfoToast(r?.error || "Could not update Upstox fetching switch.");
+      syncFetchSwitchUI(prefs.fetch_enabled !== false);
+      return;
+    }
+    prefs.fetch_enabled = target;
+    syncFetchSwitchUI(target);
+    if (r.state) renderStatus(r.state);
+    pushInfoToast(target ? "Backend Upstox fetching turned ON." : "Backend Upstox fetching turned OFF.");
+    if (target) {
+      if (r.state?.serverless && r.state?.mode === "upstox") {
+        await triggerBackendManualSync($("refreshBtn"), "⟳ Sync", true);
+      } else {
+        setTimeout(() => { pollWatchlist(); }, 600);
+      }
+    }
+  } catch {
+    pushInfoToast("Failed to toggle Upstox fetching.");
+    syncFetchSwitchUI(prefs.fetch_enabled !== false);
+  } finally {
+    if ($("fetchSwitchBtn")) $("fetchSwitchBtn").disabled = false;
+    if ($("fetchEnabledChk")) $("fetchEnabledChk").disabled = false;
+  }
+}
+if ($("fetchSwitchBtn")) {
+  $("fetchSwitchBtn").onclick = () => {
+    const cur = $("fetchSwitchBtn").classList.contains("on");
+    setBackendFetchEnabled(!cur);
+  };
+}
+if ($("fetchEnabledChk")) {
+  $("fetchEnabledChk").onchange = () => setBackendFetchEnabled($("fetchEnabledChk").checked);
+}
 
 // ---------- Setup Modal (Upstox + Alerts) ----------
 $("setupBtn").onclick = () => { $("setupMsg").textContent = ""; $("sbSetupMsg").textContent = ""; $("alertSaveMsg").textContent = ""; $("setupModal").classList.add("open"); };
@@ -1415,6 +1481,7 @@ function applyPrefsToUI() {
   document.documentElement.classList.toggle("dark", prefs.theme === "dark");
   applyThemeUI();
   $("autoRefresh").checked = prefs.auto_refresh !== false;
+  syncFetchSwitchUI(prefs.fetch_enabled !== false);
   const al = prefs.alerts || {};
   $("alEnabled").checked = Boolean(al.enabled);
   $("alSound").checked = Boolean(al.sound);

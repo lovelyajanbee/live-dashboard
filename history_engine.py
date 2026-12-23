@@ -555,6 +555,42 @@ def list_dates() -> list[str]:
     return [r["day"] for r in rows]
 
 
+def load_latest_session_bars() -> tuple[str | None, dict[str, list], dict[str, dict]]:
+    """Load the latest saved day's 5m candles and prior-day High/Low from SQLite for warm fallback."""
+    dates = list_dates()
+    if not dates:
+        return None, {}, {}
+    day = dates[0]
+    by_sym: dict[str, list] = {}
+    prev_map: dict[str, dict] = {}
+    with _DB_LOCK, _conn() as con:
+        rows_5m = con.execute(
+            "SELECT symbol, ts, open, high, low, close, volume FROM bars_5m WHERE day = ? ORDER BY symbol, ts",
+            (day,),
+        ).fetchall()
+        for r in rows_5m:
+            by_sym.setdefault(r["symbol"], []).append([r["ts"], r["open"], r["high"], r["low"], r["close"], r["volume"]])
+        prev_rows = con.execute(
+            """
+            SELECT b1.symbol, b1.day AS prev_day, b1.high, b1.low, b1.close
+            FROM bars_1d b1
+            INNER JOIN (
+                SELECT symbol, MAX(day) AS prev_day FROM bars_1d WHERE day < ? GROUP BY symbol
+            ) p ON b1.symbol = p.symbol AND b1.day = p.prev_day
+            """,
+            (day,),
+        ).fetchall()
+        for r in prev_rows:
+            prev_map[r["symbol"]] = {
+                "for": day,
+                "date": r["prev_day"],
+                "high": r["high"],
+                "low": r["low"],
+                "close": r["close"],
+            }
+    return day, by_sym, prev_map
+
+
 def get_eod_day(day: str, cb_start: tuple[int, int] = CB_START, cb_end: tuple[int, int] = CB_END) -> dict | None:
     meta = compute_day_once(day, force=False, cb_start=cb_start, cb_end=cb_end)
     if not meta:

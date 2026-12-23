@@ -100,7 +100,14 @@ html.dark .topbar { background: rgba(9, 13, 20, 0.88); }
 .dot.live { background: var(--up); box-shadow: 0 0 7px rgba(31, 208, 130, 0.75); }
 .dot.ok { background: var(--blue); }
 .dot.err { background: var(--down); }
+.dot.paused { background: var(--gold); box-shadow: none; }
 .meta-text { font: 11px "JetBrains Mono", monospace; color: var(--muted); white-space: nowrap; }
+.fetch-switch { display: inline-flex; align-items: center; gap: 5px; font-weight: 700; }
+.fetch-switch .fs-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
+.fetch-switch.on { border-color: rgba(31, 208, 130, 0.45); color: var(--up); background: rgba(31, 208, 130, 0.08); }
+.fetch-switch.on .fs-dot { background: var(--up); box-shadow: 0 0 6px rgba(31, 208, 130, 0.7); }
+.fetch-switch.off { border-color: rgba(242, 85, 109, 0.45); color: var(--down); background: rgba(242, 85, 109, 0.08); }
+.fetch-switch.off .fs-dot { background: var(--down); }
 
 .top-actions { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
 .btn, .pill-btn, .icon-btn, .btn-xs {

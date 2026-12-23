@@ -83,7 +83,16 @@ state = {
     "pd_total": 0,
     "pd_error": None,
     "syncing": False,
+    "fetch_enabled": True,
 }
+
+
+def _fetch_enabled() -> bool:
+    try:
+        raw = (load_settings().get("prefs") or {}).get("fetch_enabled")
+        return True if raw is None else bool(raw)
+    except Exception:
+        return True
 
 
 def market_open(now=None) -> bool:
@@ -150,6 +159,7 @@ def _state_for_request() -> dict:
         p_cnt = sum(1 for s in cur_syms if prev_hl.get(s))
     snap["serverless"] = IS_SERVERLESS
     snap["candles_loaded"] = c_cnt
+    snap["fetch_enabled"] = _fetch_enabled()
     if p_cnt > (snap.get("pd_loaded") or 0):
         snap["pd_loaded"] = p_cnt
     tok = _sandbox_token()
@@ -179,23 +189,37 @@ def init_provider():
         init_err = f"Instrument load error: {e}"
     loaded_syms = [s for s in fno if s in mapped]
     cached_pd = _load_prev_cache() if mode == "upstox" else {}
+    restored_candles: dict[str, list] = {}
+    if mode == "upstox":
+        try:
+            _, saved_c, saved_pd = HE.load_latest_session_bars()
+            loaded_set = set(loaded_syms)
+            restored_candles = {s: bars for s, bars in saved_c.items() if s in loaded_set and bars}
+            for s, ph in saved_pd.items():
+                if s in loaded_set and s not in cached_pd:
+                    cached_pd[s] = ph
+        except Exception as e:
+            print(f"restore 5m snapshot error: {e}", flush=True)
     with lock:
         provider = new_provider
         keys = mapped
         symbols = loaded_syms
-        candles = {}
+        candles = restored_candles
         ltp = {}
         prev_hl = cached_pd
         auto_seen.clear()
+        c_cnt = sum(1 for s in loaded_syms if restored_candles.get(s))
+        p_cnt = sum(1 for s in loaded_syms if cached_pd.get(s))
         state.update(
             mode=mode,
             serverless=IS_SERVERLESS,
             has_token=bool(token),
             has_sandbox_token=bool(sb_tok),
+            fetch_enabled=_fetch_enabled(),
             symbols_count=len(loaded_syms),
-            candles_loaded=0,
+            candles_loaded=c_cnt,
             pd_total=len(loaded_syms),
-            pd_loaded=0,
+            pd_loaded=p_cnt,
             pd_error=None,
             last_error=init_err,
             token_error=None,
@@ -224,7 +248,8 @@ def sync_candles():
                 d = datetime.fromtimestamp(bars[-1][0], IST).date()
                 bars = [x for x in bars if datetime.fromtimestamp(x[0], IST).date() == d]
             with lock:
-                candles[sym] = bars
+                if bars or not candles.get(sym):
+                    candles[sym] = bars
         except TokenRejectedError as e:
             state["token_error"] = str(e)
             state["last_error"] = str(e)
@@ -288,6 +313,8 @@ def sync_prev_day():
 
 
 def sync_ltp():
+    if state["mode"] == "upstox" and not _fetch_enabled():
+        return
     with lock:
         cur_syms = list(symbols)
         cur_keys = dict(keys)
@@ -330,7 +357,8 @@ def _sync_symbol_one(sym: str, cur_prov, cur_key: str, fetch_pd: bool = True):
             d = datetime.fromtimestamp(bars[-1][0], IST).date()
             bars = [x for x in bars if datetime.fromtimestamp(x[0], IST).date() == d]
         with lock:
-            candles[sym] = bars
+            if bars or not candles.get(sym):
+                candles[sym] = bars
     except TokenRejectedError as e:
         state["token_error"] = str(e)
         state["last_error"] = str(e)
@@ -359,6 +387,8 @@ def _sync_symbol_one(sym: str, cur_prov, cur_key: str, fetch_pd: bool = True):
 
 def _run_sync_batch(offset: int = 0, limit: int = 20) -> dict:
     """Synchronous chunked sync for serverless environments (avoids background thread freezing)."""
+    if state["mode"] == "upstox" and not _fetch_enabled():
+        return {"ok": True, "paused": True, "skipped": "fetch_paused", "done": True, "state": _state_for_request()}
     with lock:
         cur_syms = list(symbols)
         cur_keys = dict(keys)
@@ -407,6 +437,8 @@ def _run_sync_batch(offset: int = 0, limit: int = 20) -> dict:
 
 
 def full_sync():
+    if state["mode"] == "upstox" and not _fetch_enabled():
+        return
     if not sync_lock.acquire(blocking=False):
         return
     try:
@@ -426,7 +458,8 @@ def full_sync():
 
 def background_loop():
     state["market_open"] = market_open()
-    full_sync()
+    if state["mode"] != "upstox" or _fetch_enabled():
+        full_sync()
     while True:
         now = datetime.now(IST)
         nxt = now.replace(second=5, microsecond=0, minute=now.minute - now.minute % 5) + timedelta(minutes=5)
@@ -435,10 +468,11 @@ def background_loop():
         if wake_event.wait(wait_secs):
             wake_event.clear()
             state["market_open"] = market_open()
-            full_sync()
+            if state["mode"] != "upstox" or _fetch_enabled():
+                full_sync()
             continue
         state["market_open"] = market_open()
-        if state["market_open"] and not state["token_error"]:
+        if state["market_open"] and not state["token_error"] and (state["mode"] != "upstox" or _fetch_enabled()):
             sync_candles()
             sync_ltp()
             sync_prev_day()
@@ -698,6 +732,7 @@ def _normalize_active_list(val) -> str:
 DEFAULT_PREFS = {
     "theme": "light",
     "auto_refresh": True,
+    "fetch_enabled": True,
     "alerts": {
         "enabled": False,
         "sound": False,
@@ -790,7 +825,26 @@ def api_save_prefs():
     if not _can_write():
         return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     body = request.get_json(silent=True) or {}
-    return jsonify({"ok": True, "prefs": update_prefs(body)})
+    was_enabled = _fetch_enabled()
+    saved = update_prefs(body)
+    now_enabled = bool(saved.get("fetch_enabled", True))
+    state["fetch_enabled"] = now_enabled
+    if not was_enabled and now_enabled and state["mode"] == "upstox":
+        wake_event.set()
+    return jsonify({"ok": True, "prefs": saved, "state": _state_for_request()})
+
+
+@app.post("/api/settings/fetch")
+def api_set_fetch():
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
+    body = request.get_json(silent=True) or {}
+    enabled = bool(body.get("enabled"))
+    saved = update_prefs({"fetch_enabled": enabled})
+    state["fetch_enabled"] = enabled
+    if enabled and state["mode"] == "upstox":
+        wake_event.set()
+    return jsonify({"ok": True, "fetch_enabled": enabled, "prefs": saved, "state": _state_for_request()})
 
 
 @app.post("/api/auto/clear")
@@ -1310,7 +1364,7 @@ def api_candles(symbol):
         cur_prov = provider
         cur_key = keys.get(sym)
     # On-demand fetch for serverless / cold start so clicking any stock loads immediately
-    if not bars and cur_key and not state["token_error"]:
+    if not bars and cur_key and not state["token_error"] and (state["mode"] != "upstox" or _fetch_enabled()):
         _sync_symbol_one(sym, cur_prov, cur_key, fetch_pd=(p_hl is None))
         with lock:
             bars = [list(x) for x in (candles.get(sym) or [])]
@@ -1321,7 +1375,8 @@ def api_candles(symbol):
     out_bars = bars
     if include_prev and bars:
         cur_day = str(datetime.fromtimestamp(bars[-1][0], IST).date())
-        prev_bars = HE.get_previous_session_bars(sym, cur_day, provider=cur_prov, inst_key=cur_key, prev_hl=p_hl)
+        prev_prov = cur_prov if (state["mode"] != "upstox" or _fetch_enabled()) else None
+        prev_bars = HE.get_previous_session_bars(sym, cur_day, provider=prev_prov, inst_key=cur_key, prev_hl=p_hl)
         if prev_bars:
             seen = {b[0] for b in bars}
             out_bars = [b for b in prev_bars if b[0] not in seen] + bars
@@ -1338,6 +1393,8 @@ def api_candles(symbol):
 def api_refresh():
     if _dashboard_password() and not _is_authed():
         return jsonify({"ok": False, "error": "Authentication required"}), 401
+    if state["mode"] == "upstox" and not _fetch_enabled():
+        return jsonify({"ok": True, "paused": True, "skipped": "fetch_paused", "state": _state_for_request()})
     body = request.get_json(silent=True) or {}
     run_sync = IS_SERVERLESS or request.args.get("sync") == "1" or body.get("sync")
     if run_sync:
