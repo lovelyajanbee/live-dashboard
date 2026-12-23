@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from flask import Flask, jsonify, redirect, request, send_from_directory, session
+from flask import Flask, has_request_context, jsonify, redirect, request, send_from_directory, session
 
 import history_engine as HE
 from providers import (
@@ -61,6 +61,12 @@ candles: dict[str, list[list]] = {}     # sym -> [[t, o, h, l, c, v], ...]
 prev_hl: dict[str, dict] = {}           # sym -> {"for", "date", "high", "low", "close"}
 ltp: dict[str, float] = {}              # sym -> latest price
 auto_seen: dict[str, dict] = {}         # session_date -> {sym: first_detected_meta}
+_pos_ltp_cache: dict[str, float] = {}   # instrument_token -> last fetched option LTP (backend-only)
+_pos_ltp_updated_at: str | None = None
+_OPT_CACHE: dict[str, tuple[float, str | None, dict]] = {}  # sym -> (mono_ts, sync_cycle, data)
+_last_manual_sync_ts: float = 0.0
+MIN_MANUAL_SYNC_GAP_SEC = 30.0
+OPT_CACHE_TTL_SEC = 300.0               # 5-min cache aligned with backend clock sync
 
 state = {
     "mode": "mock",
@@ -70,6 +76,8 @@ state = {
     "symbols_count": 0,
     "last_candle_sync": None,
     "last_ltp_sync": None,
+    "next_sync_at": None,
+    "sync_schedule": "5m clock · 09:15–15:30 IST",
     "last_error": None,
     "token_error": None,
     "pd_loaded": 0,
@@ -81,7 +89,33 @@ state = {
 
 def market_open(now=None) -> bool:
     now = now or datetime.now(IST)
-    return now.weekday() < 5 and (9, 15) <= (now.hour, now.minute) < (15, 31)
+    return now.weekday() < 5 and (9, 15) <= (now.hour, now.minute) <= (15, 30)
+
+
+def next_market_clock_sync(now=None, offset_sec: int = 5) -> datetime:
+    """Next 5-minute IST clock boundary strictly after `now` within Mon–Fri 09:15–15:30."""
+    cur = (now or datetime.now(IST)).astimezone(IST)
+    # Candidate today
+    day = cur.date()
+    while True:
+        if day.weekday() < 5:
+            open_dt = datetime(day.year, day.month, day.day, 9, 15, offset_sec, tzinfo=IST)
+            close_dt = datetime(day.year, day.month, day.day, 15, 30, offset_sec, tzinfo=IST)
+            if day == cur.date():
+                if cur < open_dt:
+                    return open_dt
+                if cur < close_dt:
+                    base_min = (cur.minute // 5) * 5
+                    cand = cur.replace(minute=base_min, second=offset_sec, microsecond=0)
+                    if cand <= cur:
+                        cand += timedelta(minutes=5)
+                    if cand < open_dt:
+                        return open_dt
+                    if cand <= close_dt:
+                        return cand
+            else:
+                return open_dt
+        day += timedelta(days=1)
 
 
 def hm(ts: int) -> tuple[int, int]:
@@ -125,8 +159,30 @@ def _resolve_config():
 
 
 def _sandbox_token() -> str:
-    s = load_settings()
-    return (s.get("upstox_sandbox_token") or os.environ.get("UPSTOX_SANDBOX_TOKEN") or "").strip()
+    """Resolve sandbox token strictly from browser cookie first, then optional server env fallback."""
+    if has_request_context():
+        if session.get("sandbox_cleared") is True:
+            return ""
+        tok = (session.get("sandbox_token") or "").strip()
+        if tok:
+            return tok
+    return (os.environ.get("UPSTOX_SANDBOX_TOKEN") or load_settings().get("upstox_sandbox_token") or "").strip()
+
+
+def _state_for_request() -> dict:
+    with lock:
+        snap = dict(state)
+    tok = _sandbox_token()
+    snap["has_sandbox_token"] = bool(tok)
+    if has_request_context() and (session.get("sandbox_token") or "").strip():
+        snap["sandbox_storage"] = "browser_cookie"
+    elif has_request_context() and session.get("sandbox_cleared") is True:
+        snap["sandbox_storage"] = "none"
+    elif tok:
+        snap["sandbox_storage"] = "server_env"
+    else:
+        snap["sandbox_storage"] = "none"
+    return snap
 
 
 def init_provider():
@@ -151,6 +207,8 @@ def init_provider():
         ltp = {}
         prev_hl = cached_pd
         auto_seen.clear()
+        _pos_ltp_cache.clear()
+        _OPT_CACHE.clear()
         state.update(
             mode=mode,
             has_token=bool(token),
@@ -270,6 +328,34 @@ def sync_ltp():
         state["last_error"] = f"ltp: {e}"
 
 
+def sync_active_positions_ltp():
+    """Fetch live LTP strictly on the backend for active/pending sandbox option contracts."""
+    global _pos_ltp_updated_at
+    if state["token_error"]:
+        return
+    try:
+        orders = HE.list_sandbox_orders(limit=100)
+        tokens = list(dict.fromkeys(
+            o["instrument_token"] for o in orders
+            if o["status"] in ("OPEN", "FILLED", "PLACED") and o.get("instrument_token")
+        ))
+        if not tokens:
+            with lock:
+                _pos_ltp_updated_at = datetime.now(IST).strftime("%H:%M:%S")
+            return
+        with lock:
+            cur_prov = provider
+        q = cur_prov.quotes_ltp(tokens)
+        with lock:
+            _pos_ltp_cache.update(q)
+            _pos_ltp_updated_at = datetime.now(IST).strftime("%H:%M:%S")
+    except TokenRejectedError as e:
+        state["token_error"] = str(e)
+        state["last_error"] = str(e)
+    except Exception as e:
+        print(f"pos ltp sync error: {e}", flush=True)
+
+
 def _persist_today_to_history():
     try:
         cb_start, cb_end = _cb_window_from_prefs()
@@ -296,6 +382,9 @@ def full_sync():
         if not state["token_error"]:
             sync_ltp()
         if not state["token_error"]:
+            sync_active_positions_ltp()
+        if not state["token_error"]:
+            _OPT_CACHE.clear()
             _persist_today_to_history()
     finally:
         state["syncing"] = False
@@ -307,19 +396,31 @@ def background_loop():
     full_sync()
     while True:
         now = datetime.now(IST)
-        nxt = now.replace(second=5, microsecond=0, minute=now.minute - now.minute % 5) + timedelta(minutes=5)
+        nxt = next_market_clock_sync(now, offset_sec=5)
+        with lock:
+            state["next_sync_at"] = nxt.isoformat(timespec="seconds")
+            state["market_open"] = market_open(now)
         wait_secs = max(1.0, (nxt - now).total_seconds())
         if wake_event.wait(wait_secs):
             wake_event.clear()
             state["market_open"] = market_open()
             full_sync()
             continue
-        state["market_open"] = market_open()
+        fired_at = datetime.now(IST)
+        state["market_open"] = market_open(fired_at)
         if state["market_open"] and not state["token_error"]:
-            sync_candles()
-            sync_ltp()
-            sync_prev_day()
-            _persist_today_to_history()
+            if sync_lock.acquire(blocking=False):
+                try:
+                    state["syncing"] = True
+                    sync_candles()
+                    sync_ltp()
+                    sync_prev_day()
+                    sync_active_positions_ltp()
+                    _OPT_CACHE.clear()
+                    _persist_today_to_history()
+                finally:
+                    state["syncing"] = False
+                    sync_lock.release()
 
 
 # ---------- Indicator / Condition Calculations (shared with history_engine) ----------
@@ -404,6 +505,7 @@ app = Flask(__name__, static_folder=str(HERE / "static"), static_url_path="")
 app.secret_key = _app_secret_key()
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 
 
 def _dashboard_password() -> str:
@@ -448,18 +550,18 @@ def _require_cloud_auth():
 
 
 _LOGIN_HTML = """<!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Live Dashboard · Sign In</title>
 <style>
-  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#000; color:#e9edf5; font:14px/1.45 system-ui,-apple-system,sans-serif; }
-  .card { width:min(380px,92vw); background:#0a0c11; border:1px solid rgba(255,255,255,0.12); border-radius:14px; padding:24px; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#eef1f5; color:#111827; font:14px/1.45 system-ui,-apple-system,sans-serif; }
+  .card { width:min(380px,92vw); background:#ffffff; border:1px solid #d6dde6; border-radius:14px; padding:24px; box-shadow:0 8px 28px rgba(15,23,42,0.08); }
   h1 { margin:0 0 6px; font-size:20px; }
-  p { margin:0 0 16px; color:#7e8799; font-size:12.5px; }
-  input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid rgba(255,255,255,0.15); background:#11141c; color:#fff; font-size:14px; margin-bottom:12px; }
-  button { width:100%; padding:10px; border-radius:8px; border:none; background:#4d7cff; color:#fff; font-weight:700; font-size:14px; cursor:pointer; }
-  .err { color:#ff4d6d; font-size:12.5px; margin-bottom:10px; }
+  p { margin:0 0 16px; color:#617084; font-size:12.5px; }
+  input { width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #d6dde6; background:#f4f7fb; color:#111827; font-size:16px; margin-bottom:12px; }
+  button { width:100%; padding:10px; border-radius:8px; border:none; background:#2563eb; color:#fff; font-weight:700; font-size:14px; cursor:pointer; }
+  .err { color:#cf364f; font-size:12.5px; margin-bottom:10px; }
 </style>
 </head>
 <body>
@@ -505,7 +607,7 @@ def index():
 
 
 DEFAULT_PREFS = {
-    "theme": "dark",
+    "theme": "light",
     "auto_refresh": True,
     "alerts": {
         "enabled": True,
@@ -521,7 +623,7 @@ DEFAULT_PREFS = {
     "top_n": 5,
     "eod_expanded": True,
     "order_dock_open": True,
-    "pos_refresh_sec": 3,
+    "pos_refresh_sec": 30,
     "cb_start": "09:15",
     "cb_end": "10:00",
     "chart_prev_session": True,
@@ -581,8 +683,7 @@ def update_prefs(patch: dict) -> dict:
 
 @app.get("/api/status")
 def api_status():
-    with lock:
-        return jsonify({**state, "prefs": get_prefs(), "now": datetime.now(IST).isoformat(timespec="seconds")})
+    return jsonify({**_state_for_request(), "prefs": get_prefs(), "now": datetime.now(IST).isoformat(timespec="seconds")})
 
 
 @app.get("/api/prefs")
@@ -675,24 +776,28 @@ def api_save_sandbox():
     if not _can_write():
         return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
     body = request.get_json(silent=True) or {}
+    session.permanent = True
     if body.get("forget"):
-        token = ""
+        session.pop("sandbox_token", None)
+        session["sandbox_cleared"] = True
+        msg = "Sandbox token cleared from this browser cookie."
     else:
         token = (body.get("token") or "").strip()
         if not token:
             return jsonify({"ok": False, "error": "Sandbox token cannot be empty."}), 400
-    save_settings({"upstox_sandbox_token": token})
-    with lock:
-        state["has_sandbox_token"] = bool(token)
+        if len(token) > 3000:
+            return jsonify({"ok": False, "error": "Sandbox token is too large for a browser cookie."}), 400
+        session["sandbox_token"] = token
+        session.pop("sandbox_cleared", None)
+        msg = "Sandbox token saved in this browser's cookie (orders target api-sandbox.upstox.com)."
+    st = _state_for_request()
     return jsonify({
         "ok": True,
-        "has_sandbox_token": bool(token),
-        "message": "Sandbox token saved (orders target api-sandbox.upstox.com)." if token else "Sandbox token cleared.",
-        "state": dict(state),
+        "has_sandbox_token": st["has_sandbox_token"],
+        "sandbox_storage": st["sandbox_storage"],
+        "message": msg,
+        "state": st,
     })
-
-
-_OPT_CACHE: dict[str, tuple[float, dict]] = {}
 
 
 @app.get("/api/options/contracts")
@@ -700,12 +805,15 @@ def api_option_contracts():
     sym = (request.args.get("symbol") or "").strip().upper()
     if not sym:
         return jsonify({"ok": False, "error": "symbol is required"}), 400
-    force = request.args.get("force") == "1"
+    force = (request.args.get("force") == "1") and _can_write()
     now_m = time.monotonic()
-    if not force and sym in _OPT_CACHE:
-        ts_c, cached = _OPT_CACHE[sym]
-        if now_m - ts_c < 12.0:
-            return jsonify({**cached, "has_sandbox_token": bool(_sandbox_token()), "mode": state["mode"]})
+    with lock:
+        cur_cycle = state.get("last_candle_sync")
+        cached_entry = _OPT_CACHE.get(sym)
+    if not force and cached_entry:
+        ts_c, cyc_c, cached = cached_entry
+        if cyc_c == cur_cycle and (now_m - ts_c) < OPT_CACHE_TTL_SEC:
+            return jsonify({**cached, "has_sandbox_token": bool(_sandbox_token()), "mode": state["mode"], "source": "backend_cache"})
     with lock:
         cur_prov = provider
         ukey = keys.get(sym) or sym
@@ -714,8 +822,9 @@ def api_option_contracts():
             spot = candles[sym][-1][4]
     try:
         data = cur_prov.option_chain_two_expiries(ukey, sym, spot_px=spot, window=5)
-        _OPT_CACHE[sym] = (now_m, data)
-        return jsonify({**data, "has_sandbox_token": bool(_sandbox_token()), "mode": state["mode"]})
+        with lock:
+            _OPT_CACHE[sym] = (now_m, state.get("last_candle_sync"), data)
+        return jsonify({**data, "has_sandbox_token": bool(_sandbox_token()), "mode": state["mode"], "source": "backend_fetch"})
     except TokenRejectedError as e:
         return jsonify({"ok": False, "error": str(e)}), 401
     except Exception as e:
@@ -788,20 +897,11 @@ def _enrich_orders_and_summary(orders: list[dict], ltp_map: dict[str, float]) ->
 
 @app.get("/api/sandbox/orders")
 def api_sandbox_orders():
+    """Serve order history strictly from backend cached LTPs (no Upstox calls on frontend polling)."""
     orders = HE.list_sandbox_orders(limit=100)
-    live = request.args.get("live", "1") != "0"
-    active_tokens = [
-        o["instrument_token"] for o in orders
-        if o["status"] in ("OPEN", "FILLED", "PLACED") and o.get("instrument_token")
-    ]
-    ltp_map: dict[str, float] = {}
-    if live and active_tokens:
-        with lock:
-            cur_prov = provider
-        try:
-            ltp_map = cur_prov.quotes_ltp(active_tokens)
-        except Exception:
-            ltp_map = {}
+    with lock:
+        ltp_map = dict(_pos_ltp_cache)
+        updated_at = _pos_ltp_updated_at
 
     summary, _ = _enrich_orders_and_summary(orders, ltp_map)
     return jsonify({
@@ -809,28 +909,22 @@ def api_sandbox_orders():
         "summary": summary,
         "has_sandbox_token": bool(_sandbox_token()),
         "mode": state["mode"],
+        "updated_at": updated_at,
+        "source": "backend_cache",
     })
 
 
 @app.get("/api/sandbox/positions/ltp")
 def api_sandbox_positions_ltp():
-    """Lightweight refresh: fetches live LTP ONLY for active/pending placed option contracts."""
+    """Serve active position LTPs strictly from backend cache (refreshed on 5m clock sync)."""
     orders = HE.list_sandbox_orders(limit=100)
     active = [
         o for o in orders
         if o["status"] in ("OPEN", "FILLED", "PLACED") and o.get("instrument_token")
     ]
-    tokens = list(dict.fromkeys(o["instrument_token"] for o in active))
-    ltp_map: dict[str, float] = {}
-    if tokens:
-        with lock:
-            cur_prov = provider
-        try:
-            ltp_map = cur_prov.quotes_ltp(tokens)
-        except TokenRejectedError as e:
-            return jsonify({"ok": False, "error": str(e)}), 401
-        except Exception:
-            ltp_map = {}
+    with lock:
+        ltp_map = dict(_pos_ltp_cache)
+        updated_at = _pos_ltp_updated_at
 
     summary, just_filled = _enrich_orders_and_summary(orders, ltp_map)
     positions = {}
@@ -846,7 +940,8 @@ def api_sandbox_positions_ltp():
         "just_filled": just_filled,
         "summary": summary,
         "active_count": len(active),
-        "updated_at": datetime.now(IST).strftime("%H:%M:%S"),
+        "updated_at": updated_at or (state["last_ltp_sync"][11:19] if state.get("last_ltp_sync") else "–"),
+        "source": "backend_cache",
     })
 
 
@@ -884,6 +979,8 @@ def api_sandbox_place_order():
         q = cur_prov.quotes_ltp([inst_tok])
         if q.get(inst_tok):
             live_opt_px = float(q[inst_tok])
+            with lock:
+                _pos_ltp_cache[inst_tok] = live_opt_px
     except Exception:
         pass
 
@@ -1065,8 +1162,7 @@ def api_sandbox_squareoff():
 
 @app.get("/api/watchlist")
 def api_watchlist():
-    if request.args.get("live", "1") == "1":
-        sync_ltp()
+    """Serve watchlist strictly from backend 5-min cached snapshot (no Upstox API calls from frontend)."""
     prefs = get_prefs()
     cb_start, cb_end = _cb_window_from_prefs(prefs)
     rows = []
@@ -1077,6 +1173,7 @@ def api_watchlist():
             p_hl = prev_hl.get(s)
             live_px = ltp.get(s)
             rows.append(compute_symbol_metrics(s, bars, p_hl, live_px, cb_start, cb_end))
+    st_snap = _state_for_request()
     auto_list = [r for r in rows if r["auto_matched"]]
     auto_list.sort(key=lambda r: (r["cb_ts"] or 0, abs(r.get("post15_pct") or r.get("post10_pct") or 0)), reverse=True)
     top10_bull, top10_bear = HE.rank_gradual_leaders(rows, limit=10)
@@ -1087,8 +1184,9 @@ def api_watchlist():
         "top5_bear": top10_bear[:5],
         "top10_bull": top10_bull,
         "top10_bear": top10_bear,
-        "state": dict(state),
+        "state": st_snap,
         "prefs": prefs,
+        "source": "backend_cache",
         "now": datetime.now(IST).isoformat(timespec="seconds"),
     })
 
@@ -1110,7 +1208,9 @@ def api_candles(symbol):
     out_bars = bars
     if include_prev and bars:
         cur_day = str(datetime.fromtimestamp(bars[-1][0], IST).date())
-        prev_bars = HE.get_previous_session_bars(sym, cur_day, provider=cur_prov, inst_key=cur_key, prev_hl=p_hl)
+        prev_bars = HE.get_previous_session_bars(
+            sym, cur_day, provider=cur_prov, inst_key=cur_key, prev_hl=p_hl, allow_remote=False
+        )
         if prev_bars:
             seen = {b[0] for b in bars}
             out_bars = [b for b in prev_bars if b[0] not in seen] + bars
@@ -1120,11 +1220,23 @@ def api_candles(symbol):
         "meta": meta,
         "session_start_ts": session_start_ts,
         "include_prev": include_prev,
+        "source": "backend_cache",
     })
 
 
 @app.post("/api/refresh")
 def api_refresh():
+    global _last_manual_sync_ts
+    if not _can_write():
+        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
+    now_m = time.monotonic()
+    elapsed = now_m - _last_manual_sync_ts
+    if state.get("syncing"):
+        return jsonify({"ok": True, "skipped": "already_syncing", "state": dict(state)})
+    if _last_manual_sync_ts > 0 and elapsed < MIN_MANUAL_SYNC_GAP_SEC:
+        wait = int(MIN_MANUAL_SYNC_GAP_SEC - elapsed) + 1
+        return jsonify({"ok": False, "error": f"Sync cooldown active — retry in {wait}s.", "state": dict(state)}), 429
+    _last_manual_sync_ts = now_m
     threading.Thread(target=full_sync, daemon=True).start()
     return jsonify({"ok": True, "state": dict(state)})
 

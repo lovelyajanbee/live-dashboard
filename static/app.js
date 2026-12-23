@@ -9,7 +9,7 @@ const jset = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } cat
 
 // Persisted Preferences (synchronized between localStorage and backend data/settings.json)
 let prefs = jget("ld-prefs", {
-  theme: "dark",
+  theme: "light",
   auto_refresh: true,
   alerts: { enabled: true, sound: true, desktop: false, condition: "cb" },
   layers: { cb: true, pd: true, f15: true, vwap: true, ema: false, vol: true },
@@ -54,7 +54,7 @@ function savePrefs(patch) {
     }
   }
   jset("ld-prefs", prefs);
-  jset("ld-theme", prefs.theme);
+  try { localStorage.setItem("ld-theme", prefs.theme === "dark" ? "dark" : "light"); } catch {}
   fetch("/api/prefs", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -74,7 +74,7 @@ function hydrateFromServerPrefs(sp) {
     cleared_auto: sp.cleared_auto || prefs.cleared_auto || { date: "", items: {} },
   };
   jset("ld-prefs", prefs);
-  jset("ld-theme", prefs.theme);
+  try { localStorage.setItem("ld-theme", prefs.theme === "dark" ? "dark" : "light"); } catch {}
   applyPrefsToUI();
 }
 
@@ -87,7 +87,11 @@ function chartPalette() {
 }
 function applyThemeUI() {
   const dark = isDark();
-  $("themeBtn").textContent = dark ? "☀ Light" : "☾ Dark";
+  const isMob = window.innerWidth <= 860;
+  $("themeBtn").textContent = isMob ? (dark ? "☀" : "☾") : (dark ? "☀ Light" : "☾ Dark");
+  $("themeBtn").title = dark ? "Switch to Light theme" : "Switch to Dark theme";
+  const metaTc = document.querySelector('meta[name="theme-color"]');
+  if (metaTc) metaTc.setAttribute("content", dark ? "#070a0f" : "#eef1f5");
   const p = chartPalette();
   if (chart) {
     chart.applyOptions({
@@ -217,10 +221,13 @@ function drawOverlayLoop() {
           ctx.lineWidth = 1;
           [y1, y2].forEach(y => { ctx.beginPath(); ctx.moveTo(xSess, y); ctx.lineTo(pw, y); ctx.stroke(); });
           ctx.setLineDash([]);
-          ctx.fillStyle = "#60a5fa";
+          ctx.fillStyle = "#2563eb";
           ctx.font = "600 10px JetBrains Mono, monospace";
-          ctx.fillText(`15m H ${f2(currentMeta.first_high)}`, xSess + 6, y1 - 4);
-          ctx.fillText(`15m L ${f2(currentMeta.first_low)}`, xSess + 6, y2 + 11);
+          const prevAlign = ctx.textAlign;
+          ctx.textAlign = "right";
+          ctx.fillText(`15m H ${f2(currentMeta.first_high)}`, Math.max(xSess + 80, pw - 6), Math.max(14, y1 - 4));
+          ctx.fillText(`15m L ${f2(currentMeta.first_low)}`, Math.max(xSess + 80, pw - 6), Math.min(H - 32, y2 + 11));
+          ctx.textAlign = prevAlign;
         }
       }
 
@@ -325,12 +332,59 @@ function renderChartHeader() {
   $("kvAtCb").textContent = m.cb
     ? `PD ${m.pd_at_cb || "–"} · 15m ${m.first_at_cb || "–"}`
     : `Waiting >${prefs.cb_end || "10:00"}`;
+
+  if ($("mkPdh")) {
+    $("mkPdh").textContent = f2(m.prev_high);
+    $("mkPdl").textContent = f2(m.prev_low);
+    $("mk15h").textContent = f2(m.first_high);
+    $("mk15l").textContent = f2(m.first_low);
+    $("mkCb").textContent = m.cb ? `${m.cb === "up" ? "▲" : "▼"} ${m.cb_time}` : "–";
+  }
 }
 
-async function selectSymbol(sym, fit = true) {
+const isMobileViewport = () => window.innerWidth <= 860;
+let mobileView = "watchlist";
+
+function setMobileView(view) {
+  mobileView = view;
+  document.body.dataset.mobView = view;
+  document.querySelectorAll("#mobileNav .mnav-btn").forEach(b => {
+    b.classList.toggle("active", b.dataset.mnav === view);
+  });
+  if (view === "chart") {
+    requestAnimationFrame(() => {
+      const wrap = $("chart");
+      if (wrap && wrap.clientWidth && wrap.clientHeight) {
+        chart.applyOptions({ width: wrap.clientWidth, height: wrap.clientHeight });
+        if (currentBars.length) recenter();
+      }
+    });
+  } else if (view === "options") {
+    if (selectedSym && !replayActive && typeof loadOptionContracts === "function") {
+      loadOptionContracts(selectedSym, false);
+    }
+    if (typeof loadSandboxOrders === "function") loadSandboxOrders(false);
+  }
+}
+
+document.querySelectorAll("#mobileNav .mnav-btn").forEach(btn => {
+  btn.onclick = () => setMobileView(btn.dataset.mnav);
+});
+window.addEventListener("resize", () => {
+  applyThemeUI();
+  if (isMobileViewport() && mobileView === "chart") {
+    const wrap = $("chart");
+    if (wrap && wrap.clientWidth && wrap.clientHeight) {
+      chart.applyOptions({ width: wrap.clientWidth, height: wrap.clientHeight });
+    }
+  }
+});
+
+async function selectSymbol(sym, fit = true, openChartOnMobile = false) {
   selectedSym = sym;
   jset("ld-sel", sym);
   document.querySelectorAll("#wlBody tr").forEach(tr => tr.classList.toggle("sel", tr.dataset.s === sym));
+  if (openChartOnMobile && isMobileViewport()) setMobileView("chart");
   try {
     const prevFlag = prefs.chart_prev_session !== false ? "1" : "0";
     const url = replayActive && replayDay
@@ -343,7 +397,9 @@ async function selectSymbol(sym, fit = true) {
     if (currentMeta && currentMeta.ltp == null && currentMeta.close != null) currentMeta.ltp = currentMeta.close;
     currentSessionStartTs = res.session_start_ts || null;
     renderChartData(fit);
-    if (!replayActive && typeof loadOptionContracts === "function") loadOptionContracts(sym, false);
+    if (!replayActive && typeof loadOptionContracts === "function" && (!isMobileViewport() || mobileView === "options")) {
+      loadOptionContracts(sym, false);
+    }
   } catch (e) {
     console.error(e);
   }
@@ -666,12 +722,12 @@ function renderWatchlist(flashSet = new Set()) {
       <td class="sym-cell"><button class="star-btn ${inList ? "in" : ""}" data-star="${esc(r.symbol)}" type="button" title="Toggle in custom watchlist">${inList ? "★" : "☆"}</button><span class="sym-name">${esc(r.symbol)}</span></td>
       <td class="num">${f2(r.ltp)}</td>
       <td class="num ${chgCls}">${pctStr(r.chg_pct)}</td>
-      <td class="num ${p930Cls}">${pctStr(r.post15_pct)}</td>
-      <td class="num ${p930Cls}">${f2(scrVal)}</td>
+      <td class="num ${p930Cls} desktop-col">${pctStr(r.post15_pct)}</td>
+      <td class="num ${p930Cls} desktop-col">${f2(scrVal)}</td>
       <td>${cbCell}</td>
       <td class="ctr">${brkTag(r.pd_break)}</td>
       <td class="ctr">${brkTag(r.first_break)}</td>
-      <td class="ctr"><span class="logic-badge ${st}" title="${esc(st.toUpperCase())}">${lgIcon}</span></td>
+      <td class="ctr desktop-col"><span class="logic-badge ${st}" title="${esc(st.toUpperCase())}">${lgIcon}</span></td>
     </tr>`;
   }).join("");
 
@@ -679,7 +735,7 @@ function renderWatchlist(flashSet = new Set()) {
     tr.onclick = e => {
       const star = e.target.closest("[data-star]");
       if (star) { e.stopPropagation(); toggleSymbolInActiveOrFirstList(star.dataset.star); return; }
-      selectSymbol(tr.dataset.s, true);
+      selectSymbol(tr.dataset.s, true, true);
     };
   });
 }
@@ -737,7 +793,12 @@ function applyCollapse() {
   $("wlCollapse").textContent = wlCollapsed ? "▶" : "◀";
 }
 $("wlCollapse").onclick = () => { wlCollapsed = !wlCollapsed; jset("ld-wl-col", wlCollapsed); applyCollapse(); };
-$("wlExpandMobile").onclick = () => { wlCollapsed = false; jset("ld-wl-col", false); applyCollapse(); };
+$("wlExpandMobile").onclick = () => {
+  wlCollapsed = false;
+  jset("ld-wl-col", false);
+  applyCollapse();
+  if (isMobileViewport()) setMobileView("watchlist");
+};
 applyCollapse();
 
 // Keyboard Up/Down navigation
@@ -778,7 +839,7 @@ function pushAlertToast(r) {
   const el = document.createElement("div");
   el.className = `toast ${r.cb}`;
   el.innerHTML = `<strong>${esc(r.symbol)}</strong> · CB ${r.cb === "up" ? "▲" : "▼"} at ${esc(r.cb_time)}<br><span class="muted">LTP ₹${f2(r.ltp)} (${pctStr(r.chg_pct)})</span>`;
-  el.onclick = () => { selectSymbol(r.symbol, true); el.remove(); };
+  el.onclick = () => { selectSymbol(r.symbol, true, true); el.remove(); };
   $("toastContainer").prepend(el);
   setTimeout(() => el.remove(), 8000);
 }
@@ -795,17 +856,27 @@ function triggerAlertsFor(newRows) {
   }
 }
 
-// ---------- Data Polling ----------
+// ---------- Data Polling (Backend Cache Only) ----------
+let nextSyncAtMs = 0;
+
 function renderStatus(st) {
   if (!st) return;
   const isUpstox = st.mode === "upstox";
   const hasErr = !!(st.token_error || st.last_error);
   $("statusDot").className = "dot " + (hasErr ? "err" : isUpstox ? "live" : "");
   $("statusText").textContent = isUpstox
-    ? (st.token_error ? "Upstox Token Error" : `Upstox Live · ${st.symbols_count} F&O`)
-    : `Demo / Mock · ${st.symbols_count} F&O`;
-  const cTime = st.last_candle_sync ? st.last_candle_sync.slice(11, 19) : "–";
-  $("syncMeta").textContent = `5m ${cTime} · PD ${st.pd_loaded}/${st.pd_total}` + (st.syncing ? " · syncing…" : "");
+    ? (st.token_error ? "Upstox Token Error" : `Upstox · ${st.symbols_count} F&O`)
+    : `Demo · ${st.symbols_count} F&O`;
+  const cTime = st.last_candle_sync ? st.last_candle_sync.slice(11, 16) : "–";
+  const nTime = st.next_sync_at ? st.next_sync_at.slice(11, 16) : "–";
+  if (st.next_sync_at) {
+    const parsed = Date.parse(st.next_sync_at);
+    if (isFinite(parsed)) nextSyncAtMs = parsed;
+  }
+  const mktTag = st.market_open ? "" : " (Closed)";
+  $("syncMeta").textContent = st.syncing
+    ? "Backend syncing…"
+    : `5m ${cTime} → ${nTime}${mktTag} · PD ${st.pd_loaded}/${st.pd_total}`;
   $("modeUpstox").classList.toggle("active", st.mode === "upstox");
   $("modeMock").classList.toggle("active", st.mode === "mock");
 }
@@ -842,7 +913,7 @@ function renderLiveLeaders() {
   $("liveTopBull").innerHTML = mk(latestTopBull, "bull");
   $("liveTopBear").innerHTML = mk(latestTopBear, "bear");
   document.querySelectorAll("[data-lsym]").forEach(b => {
-    b.onclick = () => selectSymbol(b.dataset.lsym, true);
+    b.onclick = () => selectSymbol(b.dataset.lsym, true, true);
   });
 }
 
@@ -968,7 +1039,7 @@ let firstLoad = true;
 async function pollWatchlist() {
   if (replayActive) return;
   try {
-    const res = await (await fetch("/api/watchlist?live=1")).json();
+    const res = await (await fetch("/api/watchlist")).json();
     if (firstLoad && res.prefs) {
       firstLoad = false;
       hydrateFromServerPrefs(res.prefs);
@@ -1011,6 +1082,7 @@ async function pollWatchlist() {
     if (res.state?.last_candle_sync && res.state.last_candle_sync !== lastCandleSync) {
       lastCandleSync = res.state.last_candle_sync;
       if (selectedSym && bySymbol[selectedSym]) await selectSymbol(selectedSym, false);
+      if (typeof loadSandboxOrders === "function") loadSandboxOrders(false);
     }
 
     if (!selectedSym || !bySymbol[selectedSym]) {
@@ -1023,11 +1095,30 @@ async function pollWatchlist() {
   }
 }
 
-$("refreshBtn").onclick = async () => {
-  $("refreshBtn").textContent = "Syncing…";
-  try { await fetch("/api/refresh", { method: "POST" }); } catch {}
-  setTimeout(async () => { await pollWatchlist(); $("refreshBtn").textContent = "⟳ Sync"; }, 1200);
-};
+async function triggerBackendManualSync(btnEl, defaultLbl) {
+  if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Syncing…"; }
+  try {
+    const resp = await fetch("/api/refresh", { method: "POST" });
+    const r = await resp.json().catch(() => null);
+    if (!resp.ok || (r && r.ok === false)) {
+      pushInfoToast(r?.error || `Sync rejected (HTTP ${resp.status})`);
+    } else if (r?.skipped === "already_syncing") {
+      pushInfoToast("Backend sync is already running.");
+    } else {
+      pushInfoToast("Backend sync started.");
+    }
+  } catch {
+    pushInfoToast("Failed to reach backend.");
+  } finally {
+    setTimeout(async () => {
+      await pollWatchlist();
+      if (btnEl) { btnEl.disabled = false; btnEl.textContent = defaultLbl; }
+    }, 1500);
+  }
+}
+
+if ($("refreshBtn")) $("refreshBtn").onclick = () => triggerBackendManualSync($("refreshBtn"), "⟳ Sync");
+if ($("modalSyncBtn")) $("modalSyncBtn").onclick = () => triggerBackendManualSync($("modalSyncBtn"), "⟳ Sync Now");
 
 $("autoRefresh").onchange = () => savePrefs({ auto_refresh: $("autoRefresh").checked });
 
@@ -1142,7 +1233,7 @@ $("forgetTokenBtn").onclick = async () => {
 };
 
 function applyPrefsToUI() {
-  document.documentElement.classList.toggle("dark", prefs.theme !== "light");
+  document.documentElement.classList.toggle("dark", prefs.theme === "dark");
   applyThemeUI();
   $("autoRefresh").checked = prefs.auto_refresh !== false;
   const al = prefs.alerts || {};
@@ -1168,17 +1259,37 @@ let optExpFilter = "";
 let sbSelectedContract = null;
 let sbSide = "BUY";
 
+// Browser-local sandbox ticket preferences (isolated per browser alongside HttpOnly sandbox token cookie)
+let sbConfig = jget("ld-sb-config", { side: "BUY", lots: 1, product: "I", order_type: "MARKET" });
+sbSide = sbConfig.side === "SELL" ? "SELL" : "BUY";
+
+function saveSbConfig(patch) {
+  sbConfig = { ...sbConfig, ...patch };
+  jset("ld-sb-config", sbConfig);
+}
+
+function applySbConfigToUI() {
+  if ($("sbLots")) $("sbLots").value = Math.max(1, Number(sbConfig.lots || 1));
+  if ($("sbProduct")) $("sbProduct").value = sbConfig.product === "D" ? "D" : "I";
+  if ($("sbOrderType")) {
+    $("sbOrderType").value = sbConfig.order_type === "LIMIT" ? "LIMIT" : "MARKET";
+    $("sbPriceWrap").hidden = $("sbOrderType").value !== "LIMIT";
+  }
+  $("sbBuyBtn").classList.toggle("active", sbSide === "BUY");
+  $("sbSellBtn").classList.toggle("active", sbSide === "SELL");
+}
+
 function syncSandboxBadge(st) {
   const b = $("sbTokenBadge");
   if (!b) return;
   if (st?.mode === "mock") {
-    b.textContent = "Sandbox: Paper / Mock";
+    b.textContent = "Sandbox: Paper";
     b.style.color = "var(--gold)";
   } else if (st?.has_sandbox_token) {
-    b.textContent = "Sandbox: Connected";
+    b.textContent = st.sandbox_storage === "browser_cookie" ? "Sandbox: Browser Cookie" : "Sandbox: Connected";
     b.style.color = "var(--up)";
   } else {
-    b.textContent = "Sandbox: Token Missing";
+    b.textContent = "Sandbox: Not Set";
     b.style.color = "var(--down)";
   }
 }
@@ -1190,34 +1301,40 @@ function applyDockUI() {
   if ($("sandboxOrderForm")) $("sandboxOrderForm").hidden = !open;
   if ($("odExpiryBtns")) $("odExpiryBtns").hidden = !open;
   document.body.classList.toggle("order-dock-collapsed", !open);
-  $("toggleDockBtn").textContent = open ? "▾ Hide" : "▴ Options & Orders";
-  if ($("posRefreshSel")) $("posRefreshSel").value = String(prefs.pos_refresh_sec ?? 3);
+  if ($("toggleDockBtn")) $("toggleDockBtn").textContent = open ? "▾ Hide" : "▴ Options & Orders";
+  if ($("posRefreshSel")) $("posRefreshSel").value = String(prefs.pos_refresh_sec ?? 30);
   if (typeof setupPosRefreshTimer === "function") setupPosRefreshTimer();
   if (wasHidden && open && selectedSym && !replayActive && typeof loadOptionContracts === "function") {
     loadOptionContracts(selectedSym, false);
   }
 }
-$("toggleDockBtn").onclick = () => {
-  savePrefs({ order_dock_open: !(prefs.order_dock_open !== false) });
-  applyDockUI();
-};
+if ($("toggleDockBtn")) {
+  $("toggleDockBtn").onclick = () => {
+    savePrefs({ order_dock_open: !(prefs.order_dock_open !== false) });
+    applyDockUI();
+  };
+}
 
 function updateQtyPreview() {
   const lots = Math.max(1, Number($("sbLots").value || 1));
   const lotSz = sbSelectedContract?.lot_size || 0;
   $("sbQtyPreview").textContent = lotSz ? `Qty ${lots * lotSz}` : "Qty 0";
 }
-$("sbLots").oninput = updateQtyPreview;
+$("sbLots").oninput = () => { saveSbConfig({ lots: Math.max(1, Number($("sbLots").value || 1)) }); updateQtyPreview(); };
+$("sbProduct").onchange = () => saveSbConfig({ product: $("sbProduct").value });
 $("sbOrderType").onchange = () => {
+  saveSbConfig({ order_type: $("sbOrderType").value });
   $("sbPriceWrap").hidden = $("sbOrderType").value !== "LIMIT";
 };
 $("sbBuyBtn").onclick = () => {
   sbSide = "BUY";
+  saveSbConfig({ side: "BUY" });
   $("sbBuyBtn").classList.add("active");
   $("sbSellBtn").classList.remove("active");
 };
 $("sbSellBtn").onclick = () => {
   sbSide = "SELL";
+  saveSbConfig({ side: "SELL" });
   $("sbSellBtn").classList.add("active");
   $("sbBuyBtn").classList.remove("active");
 };
@@ -1252,11 +1369,11 @@ function renderOptionChain() {
       </button>`;
     };
     return `<tr class="${r.is_atm ? "atm-row" : ""}">
-      <td>${esc(r.expiry.slice(5))}</td>
+      <td class="desktop-col">${esc(r.expiry.slice(5))}</td>
       <td>${mkBtn(r.ce, "CE")}</td>
       <td class="ctr"><strong>${r.strike}</strong></td>
       <td>${mkBtn(r.pe, "PE")}</td>
-      <td class="num">${r.lot_size}</td>
+      <td class="num desktop-col">${r.lot_size}</td>
     </tr>`;
   }).join("");
 
@@ -1281,7 +1398,7 @@ function renderOptionChain() {
 }
 
 async function loadOptionContracts(sym, force = false) {
-  if (!sym || prefs.order_dock_open === false) return;
+  if (!sym || (prefs.order_dock_open === false && (!isMobileViewport() || mobileView !== "options"))) return;
   try {
     const res = await (await fetch(`/api/options/contracts?symbol=${encodeURIComponent(sym)}&force=${force ? 1 : 0}`)).json();
     if (res.error && !res.rows) {
@@ -1362,7 +1479,7 @@ async function refreshPositionPricesOnly(manual = false) {
 
 function setupPosRefreshTimer() {
   if (posRefreshTimer) { clearInterval(posRefreshTimer); posRefreshTimer = null; }
-  const secs = Number(prefs.pos_refresh_sec ?? 3);
+  const secs = Number(prefs.pos_refresh_sec ?? 30);
   if (secs > 0) {
     posRefreshTimer = setInterval(() => {
       if (!document.hidden && hasActivePositions) refreshPositionPricesOnly(false);
@@ -1383,7 +1500,7 @@ $("refreshPosBtn").onclick = async () => {
   b.disabled = false;
 };
 
-async function loadSandboxOrders(withLive = true) {
+async function loadSandboxOrders(withLive = false) {
   try {
     const res = await (await fetch(`/api/sandbox/orders?live=${withLive ? 1 : 0}`)).json();
     const list = res.orders || [];
@@ -1410,14 +1527,14 @@ async function loadSandboxOrders(withLive = true) {
       const pxDisp = o.status === "CLOSED" && o.exit_price != null ? f2(o.exit_price) : (o.current_ltp != null ? f2(o.current_ltp) : "–");
       const pnlDisp = o.pnl != null ? `${o.pnl >= 0 ? "+" : ""}${f2(o.pnl)}` : "–";
       return `<tr>
-        <td>${esc(tm)}</td>
+        <td class="desktop-col">${esc(tm)}</td>
         <td title="${esc(o.order_id)}"><strong>${esc(o.trading_symbol)}</strong></td>
         <td class="${sideCls}"><b>${esc(o.side)}</b></td>
-        <td class="num">${o.quantity}</td>
+        <td class="num desktop-col">${o.quantity}</td>
         <td class="num">${f2(o.order_price)}</td>
         <td class="num" data-pos-ltp="${esc(o.order_id)}">${pxDisp}</td>
         <td class="num ${pnlCls}" data-pos-pnl="${esc(o.order_id)}">${pnlDisp}</td>
-        <td class="ctr"><span class="badge">${esc(o.status)}</span></td>
+        <td class="ctr desktop-col"><span class="badge">${esc(o.status)}</span></td>
         <td class="ctr">${act}</td>
       </tr>`;
     }).join("");
@@ -1439,7 +1556,7 @@ async function loadSandboxOrders(withLive = true) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ order_id: b.dataset.sqoff }),
         });
-        loadSandboxOrders(true);
+        loadSandboxOrders(false);
       };
     });
   } catch (e) {
@@ -1450,7 +1567,7 @@ async function loadSandboxOrders(withLive = true) {
 $("refreshOrdBtn").onclick = async () => {
   const b = $("refreshOrdBtn");
   b.disabled = true;
-  await loadSandboxOrders(true);
+  await loadSandboxOrders(false);
   b.disabled = false;
 };
 
@@ -1492,7 +1609,7 @@ $("sandboxOrderForm").onsubmit = async e => {
     } else {
       msg.className = "ot-msg ok";
       msg.textContent = `${r.order.side} ${r.order.quantity} ${r.order.trading_symbol} · ${r.order.status} (${r.order.order_id})`;
-      loadSandboxOrders();
+      loadSandboxOrders(false);
     }
   } catch {
     msg.className = "ot-msg err";
@@ -1508,7 +1625,7 @@ $("sandboxTokenForm").onsubmit = async e => {
   const btn = $("saveSandboxTokenBtn");
   btn.disabled = true;
   msg.className = "setup-msg";
-  msg.textContent = "Saving sandbox token…";
+  msg.textContent = "Saving sandbox token in browser cookie…";
   try {
     const resp = await fetch("/api/settings/sandbox", {
       method: "POST",
@@ -1521,7 +1638,7 @@ $("sandboxTokenForm").onsubmit = async e => {
       msg.textContent = r?.error || `HTTP ${resp.status}: Restart app if route is missing.`;
     } else {
       msg.className = "setup-msg ok";
-      msg.textContent = r.message || "Sandbox token saved.";
+      msg.textContent = r.message || "Sandbox token saved in browser cookie.";
       $("upstoxSandboxToken").value = "";
       syncSandboxBadge(r.state);
     }
@@ -1540,7 +1657,7 @@ $("forgetSandboxTokenBtn").onclick = async () => {
       body: JSON.stringify({ forget: true }),
     })).json();
     $("sbSetupMsg").className = "setup-msg ok";
-    $("sbSetupMsg").textContent = r.message || "Sandbox token cleared.";
+    $("sbSetupMsg").textContent = r.message || "Sandbox token cleared from this browser cookie.";
     syncSandboxBadge(r.state);
   } catch {
     $("sbSetupMsg").className = "setup-msg err";
@@ -1550,6 +1667,20 @@ $("forgetSandboxTokenBtn").onclick = async () => {
 
 // ---------- Boot ----------
 applyPrefsToUI();
+applySbConfigToUI();
+setMobileView(isMobileViewport() ? "watchlist" : "watchlist");
 pollWatchlist();
-loadSandboxOrders();
-setInterval(() => { if ($("autoRefresh").checked && !replayActive) pollWatchlist(); }, 15000);
+loadSandboxOrders(false);
+// Poll backend cache only (never hits Upstox directly); backend refreshes at 5m clock boundaries 09:15–15:30 IST.
+setInterval(() => {
+  if (document.hidden || !$("autoRefresh").checked || replayActive) return;
+  pollWatchlist();
+}, 30000);
+// Fast pickup ~4s after backend's scheduled 5-min clock boundary completes
+setInterval(() => {
+  if (document.hidden || !$("autoRefresh").checked || replayActive || !nextSyncAtMs) return;
+  if (Date.now() >= nextSyncAtMs + 4000) {
+    nextSyncAtMs = 0;
+    pollWatchlist();
+  }
+}, 5000);

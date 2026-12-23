@@ -604,13 +604,14 @@ def get_previous_session_bars(
     provider=None,
     inst_key: str | None = None,
     prev_hl: dict | None = None,
+    allow_remote: bool = True,
 ) -> list[list]:
     """Return 5m bars for the trading session immediately before `before_day`."""
     sym = symbol.upper()
     prev_bars = _query_prev_session_db(sym, before_day)
     if prev_bars:
         return prev_bars
-    if isinstance(provider, UpstoxProvider) and inst_key:
+    if allow_remote and isinstance(provider, UpstoxProvider) and inst_key:
         try:
             b5, b1 = _fetch_upstox_symbol(provider, inst_key, days=7)
             if b5:

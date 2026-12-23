@@ -1,14 +1,15 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>History &amp; Replay · F&amp;O CB Analysis</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M8 21l5-6 4 4 7-9' stroke='%23fff' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
   <script>
-    try { if (localStorage.getItem("ld-theme") === "light") document.documentElement.classList.remove("dark"); } catch (e) {}
+    try { if (localStorage.getItem("ld-theme") === "dark") document.documentElement.classList.add("dark"); } catch (e) {}
   </script>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -31,7 +32,7 @@
 
     <div class="top-actions">
       <button class="btn" id="syncYahooBtn" type="button" title="Fetch recent 5m &amp; daily bars from Yahoo Finance / Upstox and compute EOD once">⟳ Sync Past Days</button>
-      <button class="btn" id="themeBtn" type="button">☀ Light</button>
+      <button class="btn" id="themeBtn" type="button">☾ Dark</button>
     </div>
   </header>
 

@@ -46,7 +46,7 @@ function applyThemeUI() {
 }
 $("themeBtn").onclick = () => {
   document.documentElement.classList.toggle("dark");
-  jset("ld-theme", isDark() ? "dark" : "light");
+  try { localStorage.setItem("ld-theme", isDark() ? "dark" : "light"); } catch {}
   applyThemeUI();
 };
 
