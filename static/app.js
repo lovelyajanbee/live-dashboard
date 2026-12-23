@@ -1073,6 +1073,8 @@ if ($("lrSyncBtn")) {
       const r = await resp.json().catch(() => null);
       if (!resp.ok || !r || r.ok === false) {
         pushInfoToast(r?.error || `History sync failed (HTTP ${resp.status})`);
+      } else if (r.skipped === "already_syncing") {
+        pushInfoToast("History sync is already running.");
       } else {
         const msg = r.source === "mock"
           ? `Seeded ${r.days?.length || 0} mock replay day(s)`

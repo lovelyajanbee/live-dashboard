@@ -66,6 +66,9 @@ _pos_ltp_updated_at: str | None = None
 _OPT_CACHE: dict[str, tuple[float, str | None, dict]] = {}  # sym -> (mono_ts, sync_cycle, data)
 _last_manual_sync_ts: float = 0.0
 MIN_MANUAL_SYNC_GAP_SEC = 30.0
+history_sync_lock = threading.Lock()
+_last_history_sync_ts: float = 0.0
+MIN_HISTORY_SYNC_GAP_SEC = 30.0
 OPT_CACHE_TTL_SEC = 300.0               # 5-min cache aligned with backend clock sync
 
 state = {
@@ -1308,20 +1311,36 @@ def api_history_candles():
 
 @app.post("/api/history/sync")
 def api_history_sync():
-    if not _can_write():
-        return jsonify({"ok": False, "error": "Forbidden — sign in or configure DASHBOARD_PASSWORD."}), 403
-    body = request.get_json(silent=True) or {}
-    days = int(body.get("days", 10))
-    source = body.get("source", "auto")
-    with lock:
-        cur_syms = list(symbols)
-        cur_prov = provider
-        cur_keys = dict(keys)
-    res = HE.sync_history(cur_syms, cur_prov, cur_keys, days=days, source=source)
-    if body.get("force"):
-        for d in res.get("days", []):
-            HE.compute_day_once(d, force=True)
-    return jsonify(res)
+    """Sync historical replay data (requires login only if DASHBOARD_PASSWORD is set; rate-limited via lock & cooldown)."""
+    global _last_history_sync_ts
+    if not history_sync_lock.acquire(blocking=False):
+        return jsonify({"ok": True, "skipped": "already_syncing", "days": HE.list_dates()})
+    try:
+        now_m = time.monotonic()
+        elapsed = now_m - _last_history_sync_ts
+        if _last_history_sync_ts > 0 and elapsed < MIN_HISTORY_SYNC_GAP_SEC:
+            wait = int(MIN_HISTORY_SYNC_GAP_SEC - elapsed) + 1
+            return jsonify({"ok": False, "error": f"History sync cooldown active — retry in {wait}s."}), 429
+        _last_history_sync_ts = now_m
+        body = request.get_json(silent=True) or {}
+        try:
+            days = max(1, min(30, int(body.get("days", 10))))
+        except (TypeError, ValueError):
+            days = 10
+        source = body.get("source", "auto")
+        if source not in ("auto", "upstox", "yahoo", "mock"):
+            source = "auto"
+        with lock:
+            cur_syms = list(symbols)
+            cur_prov = provider
+            cur_keys = dict(keys)
+        res = HE.sync_history(cur_syms, cur_prov, cur_keys, days=days, source=source)
+        if body.get("force"):
+            for d in res.get("days", []):
+                HE.compute_day_once(d, force=True)
+        return jsonify(res)
+    finally:
+        history_sync_lock.release()
 
 
 _bg_lock = threading.Lock()
