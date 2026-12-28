@@ -412,6 +412,96 @@ window.addEventListener("resize", () => {
   }
 });
 
+let chartStreamEs = null;
+let chartStreamSym = null;
+let lastServerless = false;
+
+function setWsBadge(st) {
+  const b = $("wsBadge");
+  if (!b) return;
+  if (replayActive || !st || st.status === "unsupported") {
+    b.hidden = true;
+    return;
+  }
+  b.hidden = false;
+  const s = st.status || "idle";
+  b.className = "ws-badge " + (s === "connected" ? "live" : s === "mock" ? "mock" : s === "paused" ? "paused" : s === "error" ? "err" : "");
+  b.textContent = s === "connected" ? "WS LTPC" : s === "mock" ? "WS Mock" : s === "connecting" ? "WS…" : s === "paused" ? "WS OFF" : s === "error" ? "WS Err" : "WS";
+  b.title = st.error ? `WS Error: ${st.error}` : `Upstox V3 LTPC (${st.symbol || "active chart"})`;
+}
+
+function closeChartStream() {
+  if (chartStreamEs) {
+    try { chartStreamEs.close(); } catch {}
+    chartStreamEs = null;
+  }
+  chartStreamSym = null;
+  setWsBadge(null);
+}
+
+function applyChartLiveTick(tick) {
+  if (!tick || replayActive || tick.symbol !== selectedSym || !currentBars.length) return;
+  const px = Number(tick.ltp);
+  if (!isFinite(px) || px <= 0) return;
+
+  const last = currentBars[currentBars.length - 1];
+  const rawTs = Number(tick.ltt || 0);
+  const tickSec = rawTs > 1e11 ? Math.floor(rawTs / 1000) : (rawTs > 0 ? Math.floor(rawTs) : Math.floor(Date.now() / 1000));
+  const barTime = Math.floor(tickSec / 300) * 300;
+
+  let activeBar = last;
+  if (barTime > last.time && (barTime - last.time) <= 3600) {
+    activeBar = { time: barTime, open: px, high: px, low: px, close: px, volume: 0 };
+    currentBars.push(activeBar);
+  } else {
+    activeBar.close = px;
+    if (px > activeBar.high) activeBar.high = px;
+    if (px < activeBar.low) activeBar.low = px;
+  }
+  candleSeries.update({
+    time: activeBar.time,
+    open: activeBar.open,
+    high: activeBar.high,
+    low: activeBar.low,
+    close: activeBar.close,
+  });
+  updateLegend(activeBar);
+
+  if (currentMeta && currentMeta.symbol === selectedSym) {
+    currentMeta.ltp = px;
+    currentMeta.close = px;
+    const base = Number(currentMeta.prev_close || tick.cp || 0);
+    if (base > 0) currentMeta.chg_pct = ((px - base) / base) * 100;
+    renderChartHeader();
+  }
+  if (bySymbol[selectedSym]) {
+    bySymbol[selectedSym].ltp = px;
+    if (currentMeta && currentMeta.chg_pct != null) bySymbol[selectedSym].chg_pct = currentMeta.chg_pct;
+  }
+}
+
+function connectChartStream(sym) {
+  if (!sym || replayActive || lastServerless || document.hidden) {
+    closeChartStream();
+    return;
+  }
+  if (chartStreamEs && chartStreamSym === sym) return;
+  closeChartStream();
+  chartStreamSym = sym;
+  setWsBadge({ status: "connecting", symbol: sym });
+  const es = new EventSource(`/api/chart/stream?symbol=${encodeURIComponent(sym)}`);
+  chartStreamEs = es;
+  es.addEventListener("ws_status", e => {
+    try { setWsBadge(JSON.parse(e.data)); } catch {}
+  });
+  es.addEventListener("tick", e => {
+    try { applyChartLiveTick(JSON.parse(e.data)); } catch {}
+  });
+  es.onerror = () => {
+    if (chartStreamEs === es) setWsBadge({ status: "connecting", symbol: sym });
+  };
+}
+
 async function selectSymbol(sym, fit = true, openChartOnMobile = false) {
   selectedSym = sym;
   jset("ld-sel", sym);
@@ -429,6 +519,8 @@ async function selectSymbol(sym, fit = true, openChartOnMobile = false) {
     if (currentMeta && currentMeta.ltp == null && currentMeta.close != null) currentMeta.ltp = currentMeta.close;
     currentSessionStartTs = res.session_start_ts || null;
     renderChartData(fit);
+    if (!replayActive) connectChartStream(sym);
+    else closeChartStream();
     if (!replayActive && typeof loadOptionContracts === "function" && (!isMobileViewport() || mobileView === "options")) {
       loadOptionContracts(sym, false);
     }
@@ -927,6 +1019,8 @@ function syncFetchSwitchUI(enabled) {
 
 function renderStatus(st) {
   if (!st) return;
+  lastServerless = !!st.serverless;
+  if (st.chart_ws) setWsBadge(st.chart_ws);
   const isUpstox = st.mode === "upstox";
   const fetchOn = st.fetch_enabled !== false;
   syncFetchSwitchUI(fetchOn);
@@ -1061,6 +1155,7 @@ async function refreshReplayDates(forceRefresh = false) {
 
 async function enterLiveReplay() {
   replayActive = true;
+  closeChartStream();
   $("liveReplayBtn").classList.add("primary");
   $("liveReplayBar").hidden = false;
   document.body.classList.add("live-replay-on");
@@ -1947,3 +2042,7 @@ setInterval(() => {
     pollWatchlist();
   }
 }, 5000);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) closeChartStream();
+  else if (!replayActive && selectedSym) connectChartStream(selectedSym);
+});

@@ -109,6 +109,27 @@ html.dark .topbar { background: rgba(9, 13, 20, 0.88); }
 .fetch-switch.off { border-color: rgba(242, 85, 109, 0.45); color: var(--down); background: rgba(242, 85, 109, 0.08); }
 .fetch-switch.off .fs-dot { background: var(--down); }
 
+.ws-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font: 700 10px "JetBrains Mono", monospace;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.ws-badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.ws-badge.live { color: var(--up); border-color: rgba(31, 208, 130, 0.45); background: rgba(31, 208, 130, 0.08); }
+.ws-badge.live::before { background: var(--up); box-shadow: 0 0 6px rgba(31, 208, 130, 0.8); }
+.ws-badge.mock { color: var(--blue); border-color: rgba(59, 130, 246, 0.4); background: var(--blue-bg); }
+.ws-badge.mock::before { background: var(--blue); }
+.ws-badge.paused { color: var(--gold); border-color: rgba(245, 158, 11, 0.4); }
+.ws-badge.paused::before { background: var(--gold); }
+.ws-badge.err { color: var(--down); border-color: rgba(242, 85, 109, 0.45); }
+.ws-badge.err::before { background: var(--down); }
+
 .top-actions { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
 .btn, .pill-btn, .icon-btn, .btn-xs {
   font: 600 11.5px "Inter", system-ui, sans-serif;
