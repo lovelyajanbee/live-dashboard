@@ -1248,6 +1248,7 @@ async function triggerBackendManualSync(btnEl, defaultLbl, silentAuto = false) {
   batchSyncRunning = true;
   if (btnEl) { btnEl.disabled = true; btnEl.textContent = "Syncing…"; }
   let isBatchMode = false;
+  let shouldWatch = false;
   try {
     let offset = 0;
     while (true) {
@@ -1266,6 +1267,7 @@ async function triggerBackendManualSync(btnEl, defaultLbl, silentAuto = false) {
         break;
       }
       if (r?.skipped === "already_syncing") {
+        shouldWatch = true;
         if (!silentAuto) pushInfoToast("Backend sync is already running.");
         break;
       }
@@ -1282,6 +1284,7 @@ async function triggerBackendManualSync(btnEl, defaultLbl, silentAuto = false) {
         offset = r.next_offset;
         if (offset % 60 === 0) await pollWatchlist();
       } else {
+        shouldWatch = true;
         if (!silentAuto) pushInfoToast("Backend sync started.");
         break;
       }
@@ -1290,13 +1293,27 @@ async function triggerBackendManualSync(btnEl, defaultLbl, silentAuto = false) {
     pushInfoToast("Failed to reach backend.");
   } finally {
     batchSyncRunning = false;
-    if (isBatchMode) {
+    if (isBatchMode || !shouldWatch) {
       if (btnEl) { btnEl.disabled = false; btnEl.textContent = defaultLbl; }
     } else {
-      setTimeout(async () => {
+      let tries = 0;
+      const watchSync = async () => {
+        tries += 1;
+        try {
+          const st = await (await fetch("/api/status")).json();
+          renderStatus(st);
+          if (st.syncing && tries < 45) {
+            if (btnEl) btnEl.textContent = `${st.candles_loaded || 0}/${st.symbols_count || 0}…`;
+            setTimeout(watchSync, 2000);
+            return;
+          }
+        } catch {}
         await pollWatchlist();
+        if (selectedSym && bySymbol[selectedSym]) await selectSymbol(selectedSym, false);
         if (btnEl) { btnEl.disabled = false; btnEl.textContent = defaultLbl; }
-      }, 1500);
+        if (!silentAuto) pushInfoToast("Sync completed.");
+      };
+      setTimeout(watchSync, 1500);
     }
   }
 }

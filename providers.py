@@ -407,11 +407,20 @@ class UpstoxProvider:
             "source": "upstox",
         }
 
-    def intraday_5m(self, key: str) -> list[list]:
-        j = self._get(f"/v3/historical-candle/intraday/{urllib.parse.quote(key, safe='')}/minutes/5")
+    def intraday_5m(self, key: str, fallback_if_empty: bool = False) -> list[list]:
+        ek = urllib.parse.quote(key, safe="")
+        j = self._get(f"/v3/historical-candle/intraday/{ek}/minutes/5")
         rows = j.get("data", {}).get("candles", [])
+        if not rows and fallback_if_empty:
+            today = datetime.now(IST).date()
+            frm = today - timedelta(days=7)
+            jh = self._get(f"/v3/historical-candle/{ek}/minutes/5/{today}/{frm}")
+            rows = jh.get("data", {}).get("candles", [])
         c = [[parse_ts(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5])] for r in rows]
         c.sort(key=lambda x: x[0])
+        if c and fallback_if_empty:
+            latest_d = datetime.fromtimestamp(c[-1][0], IST).date()
+            c = [x for x in c if datetime.fromtimestamp(x[0], IST).date() == latest_d]
         return c
 
     def _daily_attempts(self, key: str, days: int):

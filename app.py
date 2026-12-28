@@ -243,7 +243,11 @@ def sync_candles():
 
     def one(sym):
         try:
-            bars = cur_prov.intraday_5m(cur_keys[sym])
+            bars = (
+                cur_prov.intraday_5m(cur_keys[sym], fallback_if_empty=not market_open())
+                if state["mode"] == "upstox"
+                else cur_prov.intraday_5m(cur_keys[sym])
+            )
             if bars:
                 d = datetime.fromtimestamp(bars[-1][0], IST).date()
                 bars = [x for x in bars if datetime.fromtimestamp(x[0], IST).date() == d]
@@ -352,7 +356,11 @@ def _persist_today_to_history():
 def _sync_symbol_one(sym: str, cur_prov, cur_key: str, fetch_pd: bool = True):
     """Fetch 5m intraday bars (and missing PD H/L) for a single symbol synchronously."""
     try:
-        bars = cur_prov.intraday_5m(cur_key)
+        bars = (
+            cur_prov.intraday_5m(cur_key, fallback_if_empty=not market_open())
+            if state["mode"] == "upstox"
+            else cur_prov.intraday_5m(cur_key)
+        )
         if bars:
             d = datetime.fromtimestamp(bars[-1][0], IST).date()
             bars = [x for x in bars if datetime.fromtimestamp(x[0], IST).date() == d]
