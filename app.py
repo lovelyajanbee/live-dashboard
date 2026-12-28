@@ -64,6 +64,7 @@ candles: dict[str, list[list]] = {}     # sym -> [[t, o, h, l, c, v], ...]
 prev_hl: dict[str, dict] = {}           # sym -> {"for", "date", "high", "low", "close"}
 ltp: dict[str, float] = {}              # sym -> latest price
 auto_seen: dict[str, dict] = {}         # session_date -> {sym: first_detected_meta}
+score_peaks: dict[str, dict[str, float]] = {}  # session_date -> {sym: highest_score}
 FIXED_WATCHLISTS = ("Bull", "Bear")
 history_sync_lock = threading.Lock()
 
@@ -208,6 +209,7 @@ def init_provider():
         ltp = {}
         prev_hl = cached_pd
         auto_seen.clear()
+        score_peaks.clear()
         c_cnt = sum(1 for s in loaded_syms if restored_candles.get(s))
         p_cnt = sum(1 for s in loaded_syms if cached_pd.get(s))
         state.update(
@@ -521,9 +523,14 @@ def compute_symbol_metrics(sym: str, bars: list[list], p_hl: dict | None, live_p
     pd_break = res["pd_break"]
     first_break = res["first_break"]
 
-    # Track Auto Watchlist entry (after 10:00 AM condition met)
+    # Track Auto Watchlist entry (after 10:00 AM condition met) & monotonic score high-water mark
     sess = str(datetime.fromtimestamp(bars[-1][0], IST).date())
     day_bucket = auto_seen.setdefault(sess, {})
+    with lock:
+        peak_bucket = score_peaks.setdefault(sess, {})
+        cur_score = round(max(peak_bucket.get(sym, 0.0), float(res.get("gradual_score") or 0.0)), 2)
+        peak_bucket[sym] = cur_score
+    res["gradual_score"] = cur_score
     if cb_side:
         if sym not in day_bucket:
             day_bucket[sym] = {

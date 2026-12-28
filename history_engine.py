@@ -151,7 +151,7 @@ def _minute_of_session(ts: int) -> int:
     return (d.hour - 9) * 60 + d.minute - 15
 
 
-CALC_VER = 4
+CALC_VER = 5
 
 
 def _gradual_metrics(
@@ -162,7 +162,7 @@ def _gradual_metrics(
 ) -> dict:
     """Post-15m (09:30+) scoring:
     - post15_pct: signed % move from 09:30 close (09:25 bar close) to current price.
-    - gradual_score: positive-only magnitude of post15_pct (e.g. -4.0% bear move => 4.0)."""
+    - gradual_score: positive-only monotonic high-water mark from 09:30+ (never decreases if % drops)."""
     if not bars:
         return {"post10_pct": None, "post15_pct": None, "gradual_score": 0.0}
 
@@ -186,7 +186,25 @@ def _gradual_metrics(
     )
     c15 = bars15[-1][4] if c15_ready else None
     post15_pct = round((last_c - c15) / c15 * 100.0, 2) if (c15 and c15_ready) else None
-    score = round(abs(post15_pct), 2) if post15_pct is not None else 0.0
+
+    score = 0.0
+    if c15 and c15_ready:
+        after15 = [b for b in bars if _hm(b[0]) >= FIRST_END]
+        if direction_hint == "up":
+            vals = [((b[2] - c15) / c15 * 100.0) for b in after15]
+            if after15 or (live_px is not None and live_px > 0):
+                vals.append((last_c - c15) / c15 * 100.0)
+            score = round(max([0.0] + vals), 2)
+        elif direction_hint == "down":
+            vals = [((c15 - b[3]) / c15 * 100.0) for b in after15]
+            if after15 or (live_px is not None and live_px > 0):
+                vals.append((c15 - last_c) / c15 * 100.0)
+            score = round(max([0.0] + vals), 2)
+        else:
+            vals = [((b[2] - c15) / c15 * 100.0) for b in after15] + [((c15 - b[3]) / c15 * 100.0) for b in after15]
+            if post15_pct is not None:
+                vals.append(abs(post15_pct))
+            score = round(max([0.0] + vals), 2)
 
     return {
         "post10_pct": post10_pct,
@@ -305,7 +323,7 @@ def analyze_bars(
     base_ref = pc or day_open
     eod_pct = round((last_c - base_ref) / base_ref * 100.0, 2) if base_ref else None
     open_pct = round((last_c - day_open) / day_open * 100.0, 2) if day_open else None
-    gm = _gradual_metrics(bars, cb_side, cb_end=cb_end, live_px=live_px)
+    gm = _gradual_metrics(bars, first_side or cb_side, cb_end=cb_end, live_px=live_px)
 
     return {
         "symbol": sym,
