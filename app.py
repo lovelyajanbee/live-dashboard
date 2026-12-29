@@ -55,9 +55,9 @@ HOST = os.environ.get("HOST", "127.0.0.1").strip() or "127.0.0.1"
 DEFAULT_RPS = "12" if IS_SERVERLESS else "8"
 RATE_PER_SEC = float(os.environ.get("RATE_PER_SEC", DEFAULT_RPS))
 
-lock = threading.Lock()
+lock = threading.RLock()
 wake_event = threading.Event()
-sync_lock = threading.Lock()
+sync_lock = threading.RLock()
 
 symbols: list[str] = []
 keys: dict[str, str] = {}
@@ -68,7 +68,7 @@ ltp: dict[str, float] = {}              # sym -> latest price
 auto_seen: dict[str, dict] = {}         # session_date -> {sym: first_detected_meta}
 score_peaks: dict[str, dict[str, float]] = {}  # session_date -> {sym: highest_score}
 FIXED_WATCHLISTS = ("Bull", "Bear")
-history_sync_lock = threading.Lock()
+history_sync_lock = threading.RLock()
 
 
 def _on_chart_tick(sym: str, tick: dict):
@@ -549,21 +549,20 @@ def compute_symbol_metrics(sym: str, bars: list[list], p_hl: dict | None, live_p
 
     # Track Auto Watchlist entry (after 10:00 AM condition met) & monotonic score high-water mark
     sess = str(datetime.fromtimestamp(bars[-1][0], IST).date())
-    day_bucket = auto_seen.setdefault(sess, {})
     with lock:
+        day_bucket = auto_seen.setdefault(sess, {})
         peak_bucket = score_peaks.setdefault(sess, {})
         cur_score = round(max(peak_bucket.get(sym, 0.0), float(res.get("gradual_score") or 0.0)), 2)
         peak_bucket[sym] = cur_score
-    res["gradual_score"] = cur_score
-    if cb_side:
-        if sym not in day_bucket:
+        res["gradual_score"] = cur_score
+        if cb_side and sym not in day_bucket:
             day_bucket[sym] = {
                 "detected_at": datetime.now(IST).strftime("%H:%M:%S"),
                 "cb_time": res["cb_time"],
                 "cb_ts": res["cb_ts"],
                 "side": cb_side,
             }
-    auto_meta = day_bucket.get(sym)
+        auto_meta = day_bucket.get(sym)
     now_ts = time.time()
     closed_bars = [b for b in bars if now_ts >= b[0] + CANDLE_SECS]
     last_closed_ts = closed_bars[-1][0] if closed_bars else (bars[-1][0] if bars else None)
@@ -1372,12 +1371,9 @@ def api_watchlist():
     cb_start, cb_end = _cb_window_from_prefs(prefs)
     rows = []
     with lock:
-        cur_syms = list(symbols)
-        for s in cur_syms:
-            bars = candles.get(s) or []
-            p_hl = prev_hl.get(s)
-            live_px = ltp.get(s)
-            rows.append(compute_symbol_metrics(s, bars, p_hl, live_px, cb_start, cb_end))
+        snap_inputs = [(s, candles.get(s) or [], prev_hl.get(s), ltp.get(s)) for s in symbols]
+    for s, bars, p_hl, live_px in snap_inputs:
+        rows.append(compute_symbol_metrics(s, bars, p_hl, live_px, cb_start, cb_end))
     auto_list = [r for r in rows if r["auto_matched"]]
     auto_list.sort(key=lambda r: (r["cb_ts"] or 0, abs(r.get("post15_pct") or r.get("post10_pct") or 0)), reverse=True)
     top10_bull, top10_bear = HE.rank_gradual_leaders(rows, limit=10)
@@ -1592,7 +1588,7 @@ def api_history_sync():
         history_sync_lock.release()
 
 
-_bg_lock = threading.Lock()
+_bg_lock = threading.RLock()
 _bg_started = False
 
 
