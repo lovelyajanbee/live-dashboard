@@ -3,7 +3,6 @@ import hashlib
 import hmac
 import json
 import os
-import queue
 import secrets
 import threading
 import time
@@ -11,10 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from flask import Flask, Response, has_request_context, jsonify, redirect, request, send_from_directory, session
+from flask import Flask, has_request_context, jsonify, redirect, request, send_from_directory, session
 
 import history_engine as HE
-from ws_feed import UpstoxChartFeed
 from providers import (
     DATA,
     IS_SERVERLESS,
@@ -69,26 +67,6 @@ auto_seen: dict[str, dict] = {}         # session_date -> {sym: first_detected_m
 score_peaks: dict[str, dict[str, float]] = {}  # session_date -> {sym: highest_score}
 FIXED_WATCHLISTS = ("Bull", "Bear")
 history_sync_lock = threading.RLock()
-
-
-def _on_chart_tick(sym: str, tick: dict):
-    px = tick.get("ltp")
-    if px is not None:
-        with lock:
-            ltp[sym] = float(px)
-
-
-def _mock_chart_px(sym: str) -> float | None:
-    with lock:
-        if sym in ltp:
-            return ltp[sym]
-        bars = candles.get(sym)
-        if bars:
-            return bars[-1][4]
-    return None
-
-
-chart_feed = UpstoxChartFeed(on_tick=_on_chart_tick)
 
 state = {
     "mode": "mock",
@@ -183,7 +161,6 @@ def _state_for_request() -> dict:
     snap["serverless"] = IS_SERVERLESS
     snap["candles_loaded"] = c_cnt
     snap["fetch_enabled"] = _fetch_enabled()
-    snap["chart_ws"] = chart_feed.status_snapshot()
     if p_cnt > (snap.get("pd_loaded") or 0):
         snap["pd_loaded"] = p_cnt
     tok = _sandbox_token()
@@ -253,7 +230,6 @@ def init_provider():
         )
     if missing:
         print(f"Skipped {len(missing)} symbols not mapped on NSE_EQ")
-    chart_feed.configure(mode, token, _fetch_enabled(), mock_price_fn=_mock_chart_px)
 
 
 def session_date(sym: str):
@@ -869,8 +845,6 @@ def api_save_prefs():
     state["fetch_enabled"] = now_enabled
     if not was_enabled and now_enabled and state["mode"] == "upstox":
         wake_event.set()
-    _, tok = _resolve_config()
-    chart_feed.configure(state["mode"], tok, now_enabled, mock_price_fn=_mock_chart_px)
     return jsonify({"ok": True, "prefs": saved, "state": _state_for_request()})
 
 
@@ -884,8 +858,6 @@ def api_set_fetch():
     state["fetch_enabled"] = enabled
     if enabled and state["mode"] == "upstox":
         wake_event.set()
-    _, tok = _resolve_config()
-    chart_feed.configure(state["mode"], tok, enabled, mock_price_fn=_mock_chart_px)
     return jsonify({"ok": True, "fetch_enabled": enabled, "prefs": saved, "state": _state_for_request()})
 
 
@@ -1421,6 +1393,7 @@ def api_candles(symbol):
             out_bars = [b for b in prev_bars if b[0] not in seen] + bars
     return jsonify({
         "symbol": sym,
+        "instrument_key": cur_key or sym,
         "candles": out_bars,
         "meta": meta,
         "session_start_ts": session_start_ts,
@@ -1428,40 +1401,11 @@ def api_candles(symbol):
     })
 
 
-@app.get("/api/chart/stream")
-def api_chart_stream():
-    if _dashboard_password() and not _is_authed():
-        return jsonify({"ok": False, "error": "Authentication required"}), 401
-    sym = (request.args.get("symbol") or "").strip().upper()
-    if not sym:
-        return jsonify({"ok": False, "error": "symbol is required"}), 400
-    if IS_SERVERLESS:
-        def unsupported():
-            yield "event: ws_status\ndata: " + json.dumps({"status": "unsupported", "mode": state["mode"]}) + "\n\n"
-        return Response(unsupported(), mimetype="text/event-stream")
+@app.get("/api/keys")
+def api_keys():
     with lock:
-        cur_key = keys.get(sym) or (sym if state["mode"] == "mock" else None)
-    if not cur_key:
-        return jsonify({"ok": False, "error": f"Unknown symbol: {sym}"}), 404
-
-    cid, q = chart_feed.add_client(sym, cur_key)
-
-    def gen():
-        try:
-            while True:
-                try:
-                    ev, payload = q.get(timeout=15)
-                    yield f"event: {ev}\ndata: {json.dumps(payload)}\n\n"
-                except queue.Empty:
-                    yield ": keepalive\n\n"
-        finally:
-            chart_feed.remove_client(cid)
-
-    return Response(
-        gen(),
-        mimetype="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+        cur_keys = dict(keys)
+    return jsonify({"ok": True, "keys": cur_keys})
 
 
 @app.post("/api/refresh")

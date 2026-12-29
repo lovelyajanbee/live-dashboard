@@ -35,9 +35,13 @@
     </div>
 
     <div class="top-actions">
-      <button class="btn fetch-switch on" id="fetchSwitchBtn" type="button" aria-pressed="true" title="Start or stop Upstox data fetching in backend">
+      <button class="btn fetch-switch on" id="fetchSwitchBtn" type="button" aria-pressed="true" title="Start or stop backend REST fetching">
         <i class="fs-dot" aria-hidden="true"></i>
         <span id="fetchSwitchTxt">Fetch ON</span>
+      </button>
+      <button class="btn fetch-switch off" id="wsSwitchBtn" type="button" aria-pressed="false" title="Start or stop direct Browser-to-Upstox WebSocket for active chart">
+        <i class="fs-dot" aria-hidden="true"></i>
+        <span id="wsSwitchTxt">WS OFF</span>
       </button>
       <label class="toggle-chip desktop-only" title="Poll backend cache for the latest 5m clock snapshot (never calls Upstox directly)">
         <input type="checkbox" id="autoRefresh" checked>
@@ -408,7 +412,8 @@
       </div>
 
       <div class="setup-tabs">
-        <button class="tab active" id="stTabUpstox" type="button">Upstox API</button>
+        <button class="tab active" id="stTabUpstox" type="button">Backend API</button>
+        <button class="tab" id="stTabWs" type="button">WebSocket API</button>
         <button class="tab" id="stTabSandbox" type="button">Sandbox API</button>
         <button class="tab" id="stTabAlerts" type="button">CB &amp; Alerts</button>
       </div>
@@ -440,12 +445,38 @@
         </ol>
 
         <form id="upstoxForm">
-          <label for="upstoxToken">Upstox Access / Analytics Token</label>
-          <textarea id="upstoxToken" rows="3" placeholder="Paste your Bearer token here…"></textarea>
+          <label for="upstoxToken">Backend Upstox Access / Analytics Token (for 5m, PD &amp; History)</label>
+          <textarea id="upstoxToken" rows="3" placeholder="Paste your Backend Bearer token here…"></textarea>
           <div id="setupMsg" class="setup-msg"></div>
           <div class="modal-actions">
             <button class="btn primary" id="saveTokenBtn" type="submit">Test &amp; Save</button>
             <button class="btn danger" id="forgetTokenBtn" type="button">Clear Token</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="stPaneWs" hidden>
+        <label class="setting-row" style="margin:0 0 12px;border:1px solid var(--line);border-radius:10px;padding:9px 11px;">
+          <div>
+            <strong>Direct Browser WebSocket (LTPC)</strong>
+            <small>Streams live ticks directly from Upstox to your browser for the active chart only (calculations stay on backend REST/DB)</small>
+          </div>
+          <input type="checkbox" id="wsEnabledChk">
+        </label>
+
+        <ol class="steps">
+          <li>Generate a separate <strong>Analytics / Access Token</strong> in <a href="https://account.upstox.com/developer/apps" target="_blank" rel="noopener">Upstox Developer Console</a> if you want WebSocket isolated from the backend token.</li>
+          <li>Saved strictly in <strong>this browser</strong> (<code>localStorage</code>) — connects directly from your browser to <code>wss://wsfeeder-api.upstox.com</code>.</li>
+          <li>All CB / PD / 15m / History calculations still run from backend REST candles and do not depend on WebSocket.</li>
+        </ol>
+
+        <form id="wsTokenForm">
+          <label for="wsToken">WebSocket Upstox Access / Analytics Token (Browser Only)</label>
+          <textarea id="wsToken" rows="3" placeholder="Paste your WebSocket Bearer token here…"></textarea>
+          <div id="wsSetupMsg" class="setup-msg"></div>
+          <div class="modal-actions">
+            <button class="btn primary" id="saveWsTokenBtn" type="submit">Test &amp; Save WS Token</button>
+            <button class="btn danger" id="forgetWsTokenBtn" type="button">Clear WS Token</button>
           </div>
         </form>
       </div>
