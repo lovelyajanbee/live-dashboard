@@ -242,61 +242,28 @@ function drawOverlayLoop() {
         ctx.fillText("TODAY", xSess + 4, 12);
         ctx.restore();
       }
-      if (lay.f15 && currentMeta.first_high != null && currentMeta.first_low != null) {
-        const y1 = candleSeries.priceToCoordinate(currentMeta.first_high);
-        const y2 = candleSeries.priceToCoordinate(currentMeta.first_low);
-        if (y1 != null && y2 != null) {
-          ctx.fillStyle = "rgba(59, 130, 246, 0.08)";
-          ctx.fillRect(xSess, Math.min(y1, y2), Math.max(0, pw - xSess), Math.abs(y2 - y1));
-          ctx.setLineDash([4, 4]);
-          ctx.strokeStyle = "rgba(59, 130, 246, 0.65)";
-          ctx.lineWidth = 1;
-          [y1, y2].forEach(y => { ctx.beginPath(); ctx.moveTo(xSess, y); ctx.lineTo(pw, y); ctx.stroke(); });
-          ctx.setLineDash([]);
-          ctx.fillStyle = "#2563eb";
-          ctx.font = "600 10px JetBrains Mono, monospace";
-          const prevAlign = ctx.textAlign;
-          ctx.textAlign = "right";
-          ctx.fillText(`15m H ${f2(currentMeta.first_high)}`, Math.max(xSess + 80, pw - 6), Math.max(14, y1 - 4));
-          ctx.fillText(`15m L ${f2(currentMeta.first_low)}`, Math.max(xSess + 80, pw - 6), Math.min(H - 32, y2 + 11));
-          ctx.textAlign = prevAlign;
-        }
-      }
-
-      if (lay.cb && currentMeta.cb_high != null && currentMeta.cb_low != null && currentMeta.cb_start_ts) {
-        const x1 = ts.timeToCoordinate(currentMeta.cb_start_ts) ?? 0;
-        const x2 = ts.timeToCoordinate(currentMeta.cb_end_ts) ?? (x1 + 30);
-        const yHi = candleSeries.priceToCoordinate(currentMeta.cb_high);
-        const yLo = candleSeries.priceToCoordinate(currentMeta.cb_low);
-        if (yHi != null && yLo != null) {
-          const boxW = Math.max(8, x2 - x1);
-          ctx.fillStyle = "rgba(245, 185, 74, 0.12)";
-          ctx.fillRect(x1, Math.min(yHi, yLo), boxW, Math.abs(yLo - yHi));
-          ctx.strokeStyle = "rgba(245, 185, 74, 0.8)";
-          ctx.lineWidth = 1.2;
-          ctx.strokeRect(x1 + 0.5, Math.min(yHi, yLo) + 0.5, boxW, Math.abs(yLo - yHi));
-
-          ctx.fillStyle = "#f5b94a";
-          ctx.font = "700 10px JetBrains Mono, monospace";
-          ctx.fillText(`CB ${prefs.cb_start || "09:15"}-${prefs.cb_end || "10:00"}`, Math.max(4, x1 + 4), Math.min(yHi, yLo) - 5);
-
-          if (currentMeta.cb && currentMeta.cb_level != null) {
-            const yBrk = candleSeries.priceToCoordinate(currentMeta.cb_level);
-            const xBrk = ts.timeToCoordinate(currentMeta.cb_ts) ?? x2;
-            if (yBrk != null) {
-              const col = currentMeta.cb === "up" ? "#22d184" : "#ff4d6d";
-              ctx.strokeStyle = col;
-              ctx.lineWidth = 2;
-              ctx.setLineDash([6, 3]);
-              ctx.beginPath();
-              ctx.moveTo(x1, yBrk);
-              ctx.lineTo(pw, yBrk);
-              ctx.stroke();
-              ctx.setLineDash([]);
-              ctx.fillStyle = col;
-              ctx.fillText(`CB ${currentMeta.cb === "up" ? "▲" : "▼"} ${f2(currentMeta.cb_level)} @ ${currentMeta.cb_time}`, Math.max(8, xBrk + 6), currentMeta.cb === "up" ? yBrk - 6 : yBrk + 12);
-            }
+      if (lay.cb && currentMeta.cb && currentMeta.cb_level != null && currentMeta.cb_ts) {
+        const yBrk = candleSeries.priceToCoordinate(currentMeta.cb_level);
+        const xBrk = ts.timeToCoordinate(currentMeta.cb_ts);
+        if (yBrk != null && xBrk != null) {
+          const idx = currentBars.findIndex(b => b.time === currentMeta.cb_ts);
+          let step = 8;
+          if (idx >= 0 && idx + 1 < currentBars.length) {
+            const xn = ts.timeToCoordinate(currentBars[idx + 1].time);
+            if (xn != null) step = Math.abs(xn - xBrk);
+          } else if (idx > 0) {
+            const xp = ts.timeToCoordinate(currentBars[idx - 1].time);
+            if (xp != null) step = Math.abs(xBrk - xp);
           }
+          const halfW = Math.max(4, Math.min(24, step)) * 1.5;
+          const col = currentMeta.cb === "up" ? "#22d184" : "#ff4d6d";
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 2;
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(xBrk - halfW, yBrk);
+          ctx.lineTo(xBrk + halfW, yBrk);
+          ctx.stroke();
         }
       }
       ctx.restore();
@@ -324,6 +291,10 @@ function renderChartData(fit = false) {
     if (currentMeta.prev_high != null) pdLines.push(candleSeries.createPriceLine({ price: currentMeta.prev_high, color: "#a855f7", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "PDH" }));
     if (currentMeta.prev_low != null) pdLines.push(candleSeries.createPriceLine({ price: currentMeta.prev_low, color: "#fb923c", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "PDL" }));
   }
+  if (lay.f15 && currentMeta) {
+    if (currentMeta.first_high != null) pdLines.push(candleSeries.createPriceLine({ price: currentMeta.first_high, color: "#3b82f6", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "15m H" }));
+    if (currentMeta.first_low != null) pdLines.push(candleSeries.createPriceLine({ price: currentMeta.first_low, color: "#0ea5e9", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "15m L" }));
+  }
 
   const markers = [];
   if (lay.cb && currentMeta?.cb_ts) {
@@ -333,7 +304,7 @@ function renderChartData(fit = false) {
       position: up ? "belowBar" : "aboveBar",
       color: up ? "#22d184" : "#ff4d6d",
       shape: up ? "arrowUp" : "arrowDown",
-      text: `CB ${up ? "▲" : "▼"} ${currentMeta.cb_time}`,
+      text: `CB ${currentMeta.cb_time}`,
     });
   }
   candleSeries.setMarkers(markers);
@@ -412,6 +383,96 @@ window.addEventListener("resize", () => {
   }
 });
 
+let chartStreamEs = null;
+let chartStreamSym = null;
+let lastServerless = false;
+
+function setWsBadge(st) {
+  const b = $("wsBadge");
+  if (!b) return;
+  if (replayActive || !st || st.status === "unsupported") {
+    b.hidden = true;
+    return;
+  }
+  b.hidden = false;
+  const s = st.status || "idle";
+  b.className = "ws-badge " + (s === "connected" ? "live" : s === "mock" ? "mock" : s === "paused" ? "paused" : s === "error" ? "err" : "");
+  b.textContent = s === "connected" ? "WS LTPC" : s === "mock" ? "WS Mock" : s === "connecting" ? "WS…" : s === "paused" ? "WS OFF" : s === "error" ? "WS Err" : "WS";
+  b.title = st.error ? `WS Error: ${st.error}` : `Upstox V3 LTPC (${st.symbol || "active chart"})`;
+}
+
+function closeChartStream() {
+  if (chartStreamEs) {
+    try { chartStreamEs.close(); } catch {}
+    chartStreamEs = null;
+  }
+  chartStreamSym = null;
+  setWsBadge(null);
+}
+
+function applyChartLiveTick(tick) {
+  if (!tick || replayActive || tick.symbol !== selectedSym || !currentBars.length) return;
+  const px = Number(tick.ltp);
+  if (!isFinite(px) || px <= 0) return;
+
+  const last = currentBars[currentBars.length - 1];
+  const rawTs = Number(tick.ltt || 0);
+  const tickSec = rawTs > 1e11 ? Math.floor(rawTs / 1000) : (rawTs > 0 ? Math.floor(rawTs) : Math.floor(Date.now() / 1000));
+  const barTime = Math.floor(tickSec / 300) * 300;
+
+  let activeBar = last;
+  if (barTime > last.time && (barTime - last.time) <= 3600) {
+    activeBar = { time: barTime, open: px, high: px, low: px, close: px, volume: 0 };
+    currentBars.push(activeBar);
+  } else {
+    activeBar.close = px;
+    if (px > activeBar.high) activeBar.high = px;
+    if (px < activeBar.low) activeBar.low = px;
+  }
+  candleSeries.update({
+    time: activeBar.time,
+    open: activeBar.open,
+    high: activeBar.high,
+    low: activeBar.low,
+    close: activeBar.close,
+  });
+  updateLegend(activeBar);
+
+  if (currentMeta && currentMeta.symbol === selectedSym) {
+    currentMeta.ltp = px;
+    currentMeta.close = px;
+    const base = Number(currentMeta.prev_close || tick.cp || 0);
+    if (base > 0) currentMeta.chg_pct = ((px - base) / base) * 100;
+    renderChartHeader();
+  }
+  if (bySymbol[selectedSym]) {
+    bySymbol[selectedSym].ltp = px;
+    if (currentMeta && currentMeta.chg_pct != null) bySymbol[selectedSym].chg_pct = currentMeta.chg_pct;
+  }
+}
+
+function connectChartStream(sym) {
+  if (!sym || replayActive || lastServerless || document.hidden) {
+    closeChartStream();
+    return;
+  }
+  if (chartStreamEs && chartStreamSym === sym) return;
+  closeChartStream();
+  chartStreamSym = sym;
+  setWsBadge({ status: "connecting", symbol: sym });
+  const es = new EventSource(`/api/chart/stream?symbol=${encodeURIComponent(sym)}`);
+  chartStreamEs = es;
+  es.addEventListener("ws_status", e => {
+    try { setWsBadge(JSON.parse(e.data)); } catch {}
+  });
+  es.addEventListener("tick", e => {
+    try { applyChartLiveTick(JSON.parse(e.data)); } catch {}
+  });
+  es.onerror = () => {
+    if (chartStreamEs === es) setWsBadge({ status: "connecting", symbol: sym });
+  };
+}
+
 async function selectSymbol(sym, fit = true, openChartOnMobile = false) {
   selectedSym = sym;
   jset("ld-sel", sym);
@@ -429,6 +490,8 @@ async function selectSymbol(sym, fit = true, openChartOnMobile = false) {
     if (currentMeta && currentMeta.ltp == null && currentMeta.close != null) currentMeta.ltp = currentMeta.close;
     currentSessionStartTs = res.session_start_ts || null;
     renderChartData(fit);
+    if (!replayActive) connectChartStream(sym);
+    else closeChartStream();
     if (!replayActive && typeof loadOptionContracts === "function" && (!isMobileViewport() || mobileView === "options")) {
       loadOptionContracts(sym, false);
     }
@@ -927,6 +990,8 @@ function syncFetchSwitchUI(enabled) {
 
 function renderStatus(st) {
   if (!st) return;
+  lastServerless = !!st.serverless;
+  if (st.chart_ws) setWsBadge(st.chart_ws);
   const isUpstox = st.mode === "upstox";
   const fetchOn = st.fetch_enabled !== false;
   syncFetchSwitchUI(fetchOn);
@@ -1061,6 +1126,7 @@ async function refreshReplayDates(forceRefresh = false) {
 
 async function enterLiveReplay() {
   replayActive = true;
+  closeChartStream();
   $("liveReplayBtn").classList.add("primary");
   $("liveReplayBar").hidden = false;
   document.body.classList.add("live-replay-on");
@@ -1947,3 +2013,7 @@ setInterval(() => {
     pollWatchlist();
   }
 }, 5000);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) closeChartStream();
+  else if (!replayActive && selectedSym) connectChartStream(selectedSym);
+});

@@ -504,32 +504,23 @@ function drawModalOverlay() {
         ctx.setLineDash([3, 4]); ctx.strokeStyle = "rgba(148,163,184,0.45)"; ctx.lineWidth = 1;
         ctx.beginPath(); ctx.moveTo(xSess, 0); ctx.lineTo(xSess, H - 26); ctx.stroke(); ctx.setLineDash([]);
       }
-      if (layers.f15 && mMeta.first_high != null && mMeta.first_low != null) {
-        const y1 = mCandle.priceToCoordinate(mMeta.first_high), y2 = mCandle.priceToCoordinate(mMeta.first_low);
-        if (y1 != null && y2 != null) {
-          ctx.fillStyle = "rgba(59,130,246,0.08)";
-          ctx.fillRect(xSess, Math.min(y1, y2), Math.max(0, pw - xSess), Math.abs(y2 - y1));
-          ctx.setLineDash([4, 4]); ctx.strokeStyle = "rgba(59,130,246,0.65)"; ctx.lineWidth = 1;
-          [y1, y2].forEach(y => { ctx.beginPath(); ctx.moveTo(xSess, y); ctx.lineTo(pw, y); ctx.stroke(); });
-          ctx.setLineDash([]);
-        }
-      }
-      if (layers.cb && mMeta.cb_high != null && mMeta.cb_low != null && mMeta.cb_start_ts) {
-        const x1 = ts.timeToCoordinate(mMeta.cb_start_ts) ?? 0;
-        const x2 = ts.timeToCoordinate(mMeta.cb_end_ts) ?? (x1 + 30);
-        const yHi = mCandle.priceToCoordinate(mMeta.cb_high), yLo = mCandle.priceToCoordinate(mMeta.cb_low);
-        if (yHi != null && yLo != null) {
-          const bw = Math.max(8, x2 - x1);
-          ctx.fillStyle = "rgba(245,185,74,0.12)"; ctx.fillRect(x1, Math.min(yHi, yLo), bw, Math.abs(yLo - yHi));
-          ctx.strokeStyle = "rgba(245,185,74,0.8)"; ctx.lineWidth = 1.2; ctx.strokeRect(x1 + 0.5, Math.min(yHi, yLo) + 0.5, bw, Math.abs(yLo - yHi));
-          if (mMeta.cb && mMeta.cb_level != null) {
-            const yBrk = mCandle.priceToCoordinate(mMeta.cb_level);
-            if (yBrk != null) {
-              const col = mMeta.cb === "up" ? "#22d184" : "#ff4d6d";
-              ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([6, 3]);
-              ctx.beginPath(); ctx.moveTo(x1, yBrk); ctx.lineTo(pw, yBrk); ctx.stroke(); ctx.setLineDash([]);
-            }
+      if (layers.cb && mMeta.cb && mMeta.cb_level != null && mMeta.cb_ts) {
+        const yBrk = mCandle.priceToCoordinate(mMeta.cb_level);
+        const xBrk = ts.timeToCoordinate(mMeta.cb_ts);
+        if (yBrk != null && xBrk != null) {
+          const idx = mBars.findIndex(b => b.time === mMeta.cb_ts);
+          let step = 8;
+          if (idx >= 0 && idx + 1 < mBars.length) {
+            const xn = ts.timeToCoordinate(mBars[idx + 1].time);
+            if (xn != null) step = Math.abs(xn - xBrk);
+          } else if (idx > 0) {
+            const xp = ts.timeToCoordinate(mBars[idx - 1].time);
+            if (xp != null) step = Math.abs(xBrk - xp);
           }
+          const halfW = Math.max(4, Math.min(24, step)) * 1.5;
+          const col = mMeta.cb === "up" ? "#22d184" : "#ff4d6d";
+          ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.setLineDash([]);
+          ctx.beginPath(); ctx.moveTo(xBrk - halfW, yBrk); ctx.lineTo(xBrk + halfW, yBrk); ctx.stroke();
         }
       }
       ctx.restore();
@@ -552,11 +543,15 @@ function renderModalChart() {
     if (mMeta.prev_high != null) mPdLines.push(mCandle.createPriceLine({ price: mMeta.prev_high, color: "#a855f7", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "PDH" }));
     if (mMeta.prev_low != null) mPdLines.push(mCandle.createPriceLine({ price: mMeta.prev_low, color: "#fb923c", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "PDL" }));
   }
+  if (layers.f15 && mMeta) {
+    if (mMeta.first_high != null) mPdLines.push(mCandle.createPriceLine({ price: mMeta.first_high, color: "#3b82f6", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "15m H" }));
+    if (mMeta.first_low != null) mPdLines.push(mCandle.createPriceLine({ price: mMeta.first_low, color: "#0ea5e9", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "15m L" }));
+  }
 
   const markers = [];
   if (layers.cb && mMeta?.cb_ts) {
     const up = mMeta.cb === "up";
-    markers.push({ time: mMeta.cb_ts, position: up ? "belowBar" : "aboveBar", color: up ? "#22d184" : "#ff4d6d", shape: up ? "arrowUp" : "arrowDown", text: `CB ${up ? "▲" : "▼"} ${mMeta.cb_time}` });
+    markers.push({ time: mMeta.cb_ts, position: up ? "belowBar" : "aboveBar", color: up ? "#22d184" : "#ff4d6d", shape: up ? "arrowUp" : "arrowDown", text: `CB ${mMeta.cb_time}` });
   }
   mCandle.setMarkers(markers);
   const w = $("mChart").clientWidth || 800;
